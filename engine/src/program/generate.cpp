@@ -19870,7 +19870,40 @@ int main(int argc, char** argv) {
             if (!heat.empty() && line != "QUIT" && o.expert_profile_save_min > 0 &&
                 Clock::now() - profile_saved_at >= std::chrono::duration<double>(o.expert_profile_save_min * 60.0))
                 save_profile("periodic");
-            if (line == "QUIT") break;
+            if (line == "QUIT") {
+                // An orderly stop with --conversation-spill-persist keeps every conversation, not only the ones the RAM tier
+                // had already evicted to the SSD: the live one and the idle batch slots are parked, the writer's queue is
+                // written (its destructor would drop it), and each RAM-parked conversation goes to the SSD tier, oldest first,
+                // so that when the tier is full its own oldest-first eviction keeps the newest.  Before this, a restart lost
+                // exactly the conversations that were in use last (measured on the GX10: 7 of 8 adopted, the one in RAM read
+                // again in 13.2 s).  A crash still loses the RAM tier; nothing here can run then.
+                if (spill.enabled() && spill.persistent() && conversations.enabled()) {
+                    try {
+                        const auto t0 = Clock::now();
+                        park_current(0);
+                        for (int b = 0; b < (int) bs.size(); ++b) park_slot(b);
+                        if (spill_writer) {
+                            spill_writer->wait_idle();
+                            (void) spill_reclaim();
+                        }
+                        // (a conversation the cost rule or the disk refuses is dropped: the process is ending)
+                        size_t written = 0, skipped = 0;
+                        while (conversations.size() > 0) {
+                            const strata::core::SavedConversation img = conversations.take(0);
+                            if (spill_put(img, "kept at the stop")) ++written;
+                            else ++skipped;
+                        }
+                        std::fprintf(stderr, "strata serve: conversation cache: at the stop %zu parked conversations written to the "
+                                             "SSD tier in %.0f ms (%zu not written); on SSD %zu, %llu MiB\n", written,
+                                     std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), skipped,
+                                     spill.size(), (unsigned long long) (spill.bytes() >> 20));
+                    } catch (const std::exception& e) {
+                        std::fprintf(stderr, "strata serve: conversation cache: at the stop the RAM tier was not written to the SSD "
+                                             "tier: %s\n", e.what());
+                    }
+                }
+                break;
+            }
             // the watchdog watches a request from here until this iteration ends, whichever way it ends
             struct BusyScope {
                 BusyScope() {

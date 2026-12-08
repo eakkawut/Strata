@@ -395,7 +395,13 @@ def popen(what: str, args: list, role: str = "engine", **kw):
 
 
 # How long close() gives the engine at each step of ending it (seconds). Module values so that a test can shorten them.
+# STRATA_ENGINE_QUIT_WAIT_S lengthens the first: with --conversation-spill-persist the engine writes its RAM-parked
+# conversations to the SSD tier after QUIT (tens of GB at the disk's speed), and a terminate in the middle loses the rest.
 ENGINE_QUIT_WAIT_S, ENGINE_TERM_WAIT_S, ENGINE_KILL_WAIT_S = 20, 5, 20
+try:
+    ENGINE_QUIT_WAIT_S = max(ENGINE_QUIT_WAIT_S, float(os.environ.get("STRATA_ENGINE_QUIT_WAIT_S", "0")))
+except ValueError:
+    pass
 
 
 def end_leftover_engines(exe: str) -> None:
