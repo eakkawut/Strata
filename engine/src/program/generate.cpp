@@ -18546,7 +18546,10 @@ int main(int argc, char** argv) {
                 const char* v = std::getenv("STRATA_BATCH_MTP_FUSED");
                 return v != nullptr && v[0] != '\0' && v[0] != '0';
             }();
-            const bool try_fused_mtp = batch_mtp_fused && batch_mtp && !batch_df2 && stages.empty();
+            // Not while a prompt is read: the read feeds the prompt to the solo drafter (its on_chunk: draft_kv or
+            // mtp.prefill), on the reader's own thread under STRATA_BATCH_CONCURRENT_READ, and the fused pass runs on
+            // that same drafter (its stream, graphs and buffers); the slots then draft on their own drafters
+            const bool try_fused_mtp = batch_mtp_fused && batch_mtp && !batch_df2 && stages.empty() && !in_prompt_read;
             struct PendingSlotMtp {
                 int b = -1;
                 int first = 0;
