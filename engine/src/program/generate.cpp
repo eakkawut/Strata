@@ -6135,6 +6135,11 @@ int main(int argc, char** argv) {
                 if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.factor")) gguf_rope_factor = v->num();
                 if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.original_context_length"))
                     gguf_rope_orig_ctx = v->num();
+                // A file with no rope scaling of its own was trained over its whole context_length (Qwen4-35B-A3B:
+                // 1,048,576 natively, Qwen's card): that is the trained context, not RopeScaling's default of 262,144
+                // (Flash-Next's), which warned at every --max-context past 256K and would have been YaRN's base.
+                else if (const strata::MetaValue* c = model_gguf.get(p + "context_length"); c != nullptr && c->num() >= 1)
+                    gguf_rope_orig_ctx = c->num();
                 // The PLE hash constants (multipliers, head sizes, head offsets) when the file carries them; the artifact's
                 // own values stay the default for a file that does not.
                 {
