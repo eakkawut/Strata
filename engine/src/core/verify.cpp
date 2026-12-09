@@ -1453,14 +1453,20 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if (gprio) std::fprintf(stderr, "strata verify: STRATA_GRAPH_PRIO: stream priorities side %d, cs / side2 %d, shared expert %d\n",
                             gp_hi, gp_mid, gp_lo);
     // STRATA_PIPED_CONCURRENT=1 (opt-in): a prompt can run on the same GPU while the batch windows run, so the windows'
-    // streams get the device's highest priority (HIP: the default priority, as the drafter's)
+    // streams get the device's highest priority (HIP: the default priority, as the drafter's).
+    // STRATA_BATCH_CONCURRENT_READ=1 (one GPU) too: its reader thread runs the prompt's chunks beside the windows, and
+    // at the default priority a window waited behind them - 13-14 windows in a 2.5-3 s chunk of 8192 tokens, ~200 ms
+    // each instead of ~30 (GX10, 2026-12-09).  The mixer branch's side streams with them (below).
+    static const bool windows_hi = [] {   // (STRATA_PIPED_CONCURRENT_PRIO=0: the default priority)
+        const char* v = std::getenv("STRATA_PIPED_CONCURRENT");
+        const char* c = std::getenv("STRATA_BATCH_CONCURRENT_READ");
+        const char* p = std::getenv("STRATA_PIPED_CONCURRENT_PRIO");
+        return ((v != nullptr && std::atoi(v) != 0) || (c != nullptr && std::atoi(c) != 0)) &&
+               (p == nullptr || std::atoi(p) != 0);
+    }();
     auto make_stream = [&](cudaStream_t* s, int gp = 0) -> cudaError_t {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-        static const bool hi = [] {   // (STRATA_PIPED_CONCURRENT_PRIO=0: the default priority)
-            const char* v = std::getenv("STRATA_PIPED_CONCURRENT");
-            const char* p = std::getenv("STRATA_PIPED_CONCURRENT_PRIO");
-            return v != nullptr && std::atoi(v) != 0 && (p == nullptr || std::atoi(p) != 0);
-        }();
+        const bool hi = windows_hi;
         int lo = 0, top = 0;
         if (hi) {
             if (cudaDeviceGetStreamPriorityRange(&lo, &top) == cudaSuccess &&
@@ -1547,10 +1553,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             strata::dispatch::note("init: all-resident graph declined: STRATA_VERIFY_ALL_RESIDENT=0");
     }
     if (g_side_mixer() > 0 &&
-        ((gprio ? make_stream(&side_, gp_hi) : cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking)) != cudaSuccess ||
+        ((gprio || windows_hi ? make_stream(&side_, gp_hi) : cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking)) != cudaSuccess ||
         cudaEventCreateWithFlags(&mfork_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&mjoin_, cudaEventDisableTiming) != cudaSuccess ||
-        (gprio ? make_stream(&side2_, gp_mid) : cudaStreamCreateWithFlags(&side2_, cudaStreamNonBlocking)) != cudaSuccess ||
+        (gprio || windows_hi ? make_stream(&side2_, gp_mid) : cudaStreamCreateWithFlags(&side2_, cudaStreamNonBlocking)) != cudaSuccess ||
         cudaEventCreateWithFlags(&pfork_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&pjoin_, cudaEventDisableTiming) != cudaSuccess)) {
         err = "verify: the mixer branch's stream / events could not be created";
