@@ -232,6 +232,7 @@ bool draft_vocab_whole_head();       // STRATA_METAL_DRAFT_VOCAB=full
 
 #include <array>
 #include <chrono>
+#include <ctime>
 #include <algorithm>
 #include <memory>
 #include <iostream>
@@ -3808,6 +3809,25 @@ void peer_autonomous_guard(strata::core::PeerExperts& peer, const std::vector<in
 // draft policy's window sizes (STRATA_SPEC_FIXED=1 when it is not set; a window's size is a batch shape, and the live round times would pick it): 6 of 6 runs gave the same tokens, and two runs
 // with STRATA_LOGITS_DUMP the same logits byte for byte (RTX A6000, IQ3_S pack, MTP spec 4, default cache; decode about 3% slower than the default flags).
 static bool g_deterministic = false;
+
+// The local wall clock, to the millisecond.  The engine's log lines carry no time of their own (the log is this process's
+// stderr), so the lines that open and close a request, end a slot's reply and take a stop say it: every line between two
+// of them is placed in time, and a request is found again in the server's and a client's logs.
+static std::string wall_now() {
+    const auto now = std::chrono::system_clock::now();
+    const std::time_t t = std::chrono::system_clock::to_time_t(now);
+    std::tm tm{};
+#ifdef _WIN32
+    localtime_s(&tm, &t);
+#else
+    localtime_r(&t, &tm);
+#endif
+    const int ms = (int) (std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() % 1000);
+    char buf[48];
+    std::snprintf(buf, sizeof buf, "%04d-%02d-%02d %02d:%02d:%02d.%03d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+                  tm.tm_hour, tm.tm_min, tm.tm_sec, ms);
+    return buf;
+}
 
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
 static int engine_main(int argc, char** argv) {   // main() is at the end of this file (#3431)
@@ -15063,6 +15083,10 @@ int main(int argc, char** argv) {
                 const auto t0 = Clock::now();
                 const bool ok = spill_id && spill.put(img, *spill_id, e, &serial);
                 const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                for (const auto& d : spill.take_dropped())   // (said: which conversation left the tier for this write, and why)
+                    std::fprintf(stderr, "strata serve: conversation cache: the SSD tier dropped conv-%llu (%zu tokens, %llu MiB): %s\n",
+                                 (unsigned long long) d.serial, d.tokens, (unsigned long long) (d.bytes >> 20),
+                                 strata::core::ConversationSpill::dropped_why(d.why));
                 if (ok) {
                     if (const auto en = spill.find(serial)) {
                         std::lock_guard<std::mutex> lk(spill_cost_mu);
@@ -17827,6 +17851,13 @@ int main(int argc, char** argv) {
             double rd_ms = 0.0;
         };
         std::vector<BSlot> bs((size_t) std::max(o.batch, 0));
+        // said beside every BDONE: when a slot's reply ended and what it was (the admission's own line has only its read)
+        auto slot_ended_say = [&](int b, const BSlot& sl, const char* fin, double ms) {
+            std::fprintf(stderr, "strata batch: slot %d ended at %s: %lld tokens in %.0f ms (%.1f tok/s), %s; drafts accepted "
+                                 "%lld of %lld; it holds %zu tokens\n", b, wall_now().c_str(), (long long) sl.produced, ms,
+                         ms > 0 ? 1000.0 * (double) sl.produced / ms : 0.0, fin, (long long) sl.drafts_acc,
+                         (long long) sl.drafts_off, sl.ids.size());
+        };
         uint64_t next_batch_gen = 1;
         // STRATA_BATCH_DF2_DEFER=0: every round drafts for every slot, spare rows or not (the first measurement's behaviour, for the A/B)
         // STRATA_BATCH_DF2_CONF=P (default: --draft-conf, else 0.35; 0 off): a slot's draft rows stop where the product of the selector's probabilities falls below P;
@@ -18571,6 +18602,7 @@ int main(int argc, char** argv) {
                                  (long long) pos[first[t]]);
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                     std::printf("BDONE %d %lld nonfinite %.1f\n", b, (long long) sl.produced, ms);
+                    slot_ended_say(b, sl, "nonfinite", ms);
                     sl.active = false;
                     sl.cached = false;
                     sl.checks.clear();
@@ -18590,6 +18622,7 @@ int main(int argc, char** argv) {
                     if (fin != nullptr) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                         std::printf("BDONE %d %lld %s %.1f%s\n", b, (long long) sl.produced, fin, ms, strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
+                        slot_ended_say(b, sl, fin, ms);
                         sl.active = false;
                         sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
                         prepare_finished_pad(b);
@@ -19155,6 +19188,7 @@ int main(int argc, char** argv) {
                                          "nonfinite) and the next request reads its prompt from token 0\n", b, (long long) sl.p);
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                     std::printf("BDONE %d %lld nonfinite %.1f\n", b, (long long) sl.produced, ms);
+                    slot_ended_say(b, sl, "nonfinite", ms);
                     sl.active = false;
                     sl.fly = 0;
                     sl.cached = false;
@@ -19170,6 +19204,7 @@ int main(int argc, char** argv) {
                     char rd_txt[40] = "";   // (STRATA_SLOT_READ: what the slot's own read of the turn took)
                     if (sl.rd_ms > 0.0) std::snprintf(rd_txt, sizeof rd_txt, " read=%.1f", sl.rd_ms);
                     std::printf("BDONE %d %lld %s %.1f%s%s\n", blk.b, (long long) sl.produced, fin, ms, rd_txt, strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
+                    slot_ended_say(blk.b, sl, fin, ms);
                     sl.active = false;
                     sl.draft_ready = false;
                     // a cache again (#857), as on the pipelined path without drafts: final once its commits have run
@@ -19382,6 +19417,7 @@ int main(int argc, char** argv) {
                                      gi * GS + t, (long long) sl.p);
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                         std::printf("BDONE %d %lld nonfinite %.1f\n", gi * GS + t, (long long) sl.produced, ms);
+                        slot_ended_say(gi * GS + t, sl, "nonfinite", ms);
                         sl.active = false;
                         sl.cached = false;
                         sl.checks.clear();
@@ -19402,6 +19438,7 @@ int main(int argc, char** argv) {
                     if (fin != nullptr) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                         std::printf("BDONE %d %lld %s %.1f%s\n", gi * GS + t, (long long) sl.produced, fin, ms, strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
+                        slot_ended_say(gi * GS + t, sl, fin, ms);
                         sl.active = false;
                         // a pipelined slot is a cache again (#857: a request left alone in its slot goes back to the solo path with its
                         // drafts): its state is final once its last window has left the last stage.  A later group window whose pad
@@ -19878,6 +19915,7 @@ int main(int argc, char** argv) {
                 Clock::now() - profile_saved_at >= std::chrono::duration<double>(o.expert_profile_save_min * 60.0))
                 save_profile("periodic");
             if (line == "QUIT") {
+                std::fprintf(stderr, "strata serve: stop asked at %s\n", wall_now().c_str());
                 // An orderly stop with --conversation-spill-persist keeps every conversation, not only the ones the RAM tier
                 // had already evicted to the SSD: the live one and the idle batch slots are parked, the writer's queue is
                 // written (its destructor would drop it), and each RAM-parked conversation goes to the SSD tier, oldest first,
@@ -20976,6 +21014,8 @@ int main(int argc, char** argv) {
                         sx.append(rest.data(), rest.size());
                     }
                     const double set_ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
+                    std::fprintf(stderr, "strata serve: request at %s for slot %d: prompt %zu tokens; the slot reads the turn itself\n",
+                                 wall_now().c_str(), b, ids.size());
                     std::fprintf(stderr, "strata batch: slot %d reads its conversation's next turn in its own windows: %lld "
                                          "tokens after the %lld it holds (%s), set up in %.1f ms\n", b, (long long) (n - rd_from),
                                  (long long) rd_from, from_ck ? "its turn checkpoint" : "all it holds", set_ms);
@@ -21007,6 +21047,7 @@ int main(int argc, char** argv) {
             // for the SSD to make room (GX10, 2026-12-09: 174,954 tokens read back for the 4,869 of a subagent's system
             // prompt, the 115,603-token chat that was in use written out for it; 4 of 20 reads from the tier were such).
             bool from_ssd = false;
+            int64_t ssd_seen = 0;   // the longest start the SSD tier (or its writer) offers this prompt, for the request's line
             std::optional<strata::core::SavedConversation> ssd_donor;
             strata::core::ConversationCache::Match taken = parked;   // the match whose image is restored: RAM's, or the SSD tier's
             // 2c: a conversation the background writer still holds is still in RAM: when it serves this prompt best it is taken
@@ -21021,6 +21062,7 @@ int main(int argc, char** argv) {
                     held = std::max(held, strata::core::conversation_image_prefix(s, ids, req_imgs, want_cvec).first);
 #endif
                 });
+                ssd_seen = std::max(ssd_seen, held);
                 if (held > floor_tokens) {
                     const auto t0 = Clock::now();
                     spill_writer->wait_idle();
@@ -21054,6 +21096,7 @@ int main(int argc, char** argv) {
 #else
                 const auto sp = spill.best(ids, req_imgs, want_cvec);
 #endif
+                ssd_seen = std::max(ssd_seen, sp.tokens);
                 const auto sp_entry = sp.tokens > 0 ? spill.find(sp.serial) : std::nullopt;
                 bool sp_lends = false;   // (the rule of ConversationCache::borrows, on the entry's index)
                 if (sp_entry && !sp.live && spill.persistent()) {
@@ -21117,6 +21160,60 @@ int main(int argc, char** argv) {
                            conversations.borrows(parked));
             if (!from_ssd && parked.tokens > std::max(resume, slot_tokens) && !borrow)
                 incoming.emplace(conversations.take(parked.index));
+            {   // The request's line: when it came, what each place that holds conversations offers it, and where it starts.
+                // What is really reused is in the request's summary (a state that does not validate is read again).
+                const bool ssd_whole = from_ssd && incoming.has_value();
+                const char* from = ssd_donor ? "the start of a conversation on the SSD tier (borrowed)"
+                                 : ssd_whole ? "a conversation from the SSD tier"
+                                 : borrow ? "the start of a parked conversation (borrowed)"
+                                 : incoming ? "a parked conversation"
+                                 : slot_source >= 0 ? "a slot's conversation"
+                                 : resume > 0 ? "the session's conversation" : "nothing held";
+                const int64_t start = ssd_donor || ssd_whole ? taken.tokens : borrow || incoming ? parked.tokens
+                                    : slot_source >= 0 ? slot_tokens : resume;
+                char slot_txt[32] = "";
+                if (admit_slot >= 0) std::snprintf(slot_txt, sizeof slot_txt, " for slot %d", admit_slot);
+                std::fprintf(stderr, "strata serve: request at %s%s: prompt %zu tokens; the start it has in the session %lld, a "
+                                     "slot %lld, the RAM tier %lld, the SSD tier %lld; it starts from %s, %lld tokens\n",
+                             wall_now().c_str(), slot_txt, ids.size(), (long long) resume, (long long) slot_tokens,
+                             (long long) parked.tokens, (long long) ssd_seen, from, (long long) start);
+                // Much of it is read: the held conversation whose tokens are nearest to it, and where the two part.  A prompt
+                // that parts from its own conversation in its first tokens was rendered with another header (a template's
+                // reasoning effort, a changed system prompt); one that parts late had no saved state near that point.
+                const int64_t kSayMiss = 4096;
+                if ((int64_t) ids.size() - start >= kSayMiss) {
+                    strata::core::ConversationNearest nr;
+                    const char* where = "";
+                    auto offer = [&](const strata::core::ConversationNearest& c, const char* w) {
+                        if (c.common > nr.common) { nr = c; where = w; }
+                    };
+                    auto of_tokens = [&](const std::vector<int32_t>& h) {
+                        const int64_t k = strata::core::conversation_common_start(h, ids);
+                        return strata::core::ConversationNearest{k, h.size(), 0, (size_t) k < h.size() ? (int64_t) h[(size_t) k] : -1};
+                    };
+                    if (live_ok) offer(of_tokens(live), "the session's");
+                    for (const BSlot& sl : bs)
+                        if (sl.active || sl.cached) offer(of_tokens(sl.ids), "a slot's");
+                    offer(conversations.nearest(ids), "parked in RAM");
+                    if (spill.enabled()) offer(spill.nearest(ids), "on the SSD tier");
+                    if (nr.common == 0) {
+                        std::fprintf(stderr, "strata serve: conversation cache: %lld of this prompt's %zu tokens are read: no held "
+                                             "conversation starts with its first token\n", (long long) ((int64_t) ids.size() - start),
+                                     ids.size());
+                    } else {
+                        char held_txt[32] = "it ends";
+                        if (nr.held_id >= 0) std::snprintf(held_txt, sizeof held_txt, "it has id %lld", (long long) nr.held_id);
+                        char mine_txt[40] = "the prompt ends";
+                        if ((size_t) nr.common < ids.size())
+                            std::snprintf(mine_txt, sizeof mine_txt, "the prompt has id %lld", (long long) ids[(size_t) nr.common]);
+                        std::fprintf(stderr, "strata serve: conversation cache: %lld of this prompt's %zu tokens are read. The nearest "
+                                             "held conversation (%s, %zu tokens) has the same first %lld tokens; at token %lld %s and "
+                                             "%s. The start that could be reused is %lld tokens\n",
+                                     (long long) ((int64_t) ids.size() - start), ids.size(), where, nr.tokens, (long long) nr.common,
+                                     (long long) nr.common, held_txt, mine_txt, (long long) start);
+                    }
+                }
+            }
             if (incoming || borrow) slot_source = -1;
             // Reject the entire image before parking/overwriting the outgoing
             // state. Invalid entries can safely fall back to its existing prefix.
@@ -25465,6 +25562,15 @@ int main(int argc, char** argv) {
                          prompt_ms > 0 ? 1000.0 * read_n / prompt_ms : 0.0, (long long) produced_n, decode_ms,
                          decode_ms > 0 ? 1000.0 * produced_n / decode_ms : 0.0, (long long) draft_accepted,
                          (long long) draft_offered, checks.size(), cancelled ? " (cancelled)" : "");
+            {   // when it ended, and what is held now: the host's RAM, the card, the two tiers of the conversation cache
+                const auto mem = strata::core::sample_host_memory();
+                size_t vf_b = 0, vt_b = 0;
+                if (cudaMemGetInfo(&vf_b, &vt_b) != cudaSuccess) { (void) cudaGetLastError(); vf_b = 0; }
+                std::fprintf(stderr, "strata serve: request ended at %s: host RAM available %lld MiB, CUDA0 free %lld MiB; RAM tier "
+                                     "%zu conversations, %zu MiB; SSD tier %zu conversations, %llu MiB\n", wall_now().c_str(),
+                             mem ? (long long) (mem->available >> 20) : -1LL, (long long) (vf_b >> 20), conversations.size(),
+                             conversations.bytes() >> 20, spill.size(), (unsigned long long) (spill.bytes() >> 20));
+            }
             if (ck_from_pool + ck_fresh > 0)
                 std::fprintf(stderr, "strata serve: checkpoint pool: this request took %zu checkpoint%s ready from the pool and allocated %zu fresh\n",
                              ck_from_pool, ck_from_pool == 1 ? "" : "s", ck_fresh);

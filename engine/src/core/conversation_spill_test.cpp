@@ -299,6 +299,54 @@ int main() {
             s.close();
             fs::remove_all(root, ec2);
         }
+        {   // the log's record of what went and why (take_dropped), and the entry nearest to a prompt (nearest)
+            using Why = ConversationSpill::Dropped::Why;
+            const fs::path root = fs::temp_directory_path() / ("strata-spill-copies-" + std::to_string(std::random_device{}()));
+            ConversationSpill s;
+            s.set_turn_token(T);
+            check(s.open(root, cap, e) && s.put(img(idle), A, e) && s.put(img(v1), A, e) && s.put(img(v2), A, e) &&
+                  s.take_dropped().empty(), "dropped: nothing is recorded while there is room");
+            check(s.put(img(fresh), A, e), "dropped: a fourth entry");
+            auto d = s.take_dropped();
+            check(d.size() == 1 && d[0].why == Why::older_copy && d[0].tokens == v1.size() && d[0].bytes > (1u << 20) &&
+                  d[0].serial == 2, "dropped: the older copy, with its tokens, bytes and serial");
+            check(s.take_dropped().empty(), "dropped: handed over once");
+            check(s.put(img(sibling), A, e), "dropped: a fifth entry");
+            d = s.take_dropped();
+            check(d.size() == 1 && d[0].why == Why::least_recently_used && d[0].tokens == idle.size(),
+                  "dropped: then the least recently used");
+            check(std::string(ConversationSpill::dropped_why(Why::older_copy)) != ConversationSpill::dropped_why(Why::superseded) &&
+                  std::string(ConversationSpill::dropped_why(Why::least_recently_used)) == "the least recently used",
+                  "dropped: each reason has its words");
+            // nearest: tokens only - the longest common start with an entry's live tokens, and the entry's token there
+            std::vector<int32_t> next = v2;
+            next.push_back(99);
+            auto nr = s.nearest(next);
+            check(nr.common == (int64_t) v2.size() && nr.tokens == v2.size() && nr.held_id == -1 && nr.serial == 3,
+                  "nearest: a prompt that goes on with an entry (the entry ends where they part)");
+            nr = s.nearest(std::vector<int32_t>{T, 1, 2, T, 3, T, 9, T, 5});
+            check(nr.common == 8 && nr.tokens == v2.size() && nr.held_id == 4, "nearest: where they part, and the entry's token there");
+            nr = s.nearest(std::vector<int32_t>{T + 1, 1, 2});
+            check(nr.common == 0 && nr.tokens == 0 && nr.held_id == -1, "nearest: no entry starts like the prompt");
+            check(conversation_common_start(std::vector<int32_t>{1, 2, 3}, std::vector<int64_t>{1, 2, 4, 5}) == 2 &&
+                  conversation_common_start(std::vector<int32_t>{}, std::vector<int64_t>{1}) == 0, "common start: across token types");
+            s.close();
+            fs::remove_all(root, ec2);
+        }
+        {   // an image that holds all of an entry replaces it: recorded as superseded, not as room made
+            const fs::path root = fs::temp_directory_path() / ("strata-spill-copies-" + std::to_string(std::random_device{}()));
+            ConversationSpill s;
+            s.set_turn_token(T);
+            std::vector<int32_t> longer = fresh;
+            longer.push_back(63);
+            check(s.open(root, uint64_t(16) << 20, e) && s.put(img(fresh), A, e) && s.put(img(longer), A, e) && s.size() == 1,
+                  "dropped (superseded): the longer image replaced the entry it holds");
+            const auto d = s.take_dropped();
+            check(d.size() == 1 && d[0].why == ConversationSpill::Dropped::Why::superseded && d[0].tokens == fresh.size(),
+                  "dropped (superseded): recorded with its reason");
+            s.close();
+            fs::remove_all(root, ec2);
+        }
         {   // no turn token: the order is the least recently used, as before
             const fs::path root = fs::temp_directory_path() / ("strata-spill-copies-" + std::to_string(std::random_device{}()));
             ConversationSpill s;

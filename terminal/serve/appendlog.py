@@ -14,6 +14,24 @@ from __future__ import annotations
 import os
 
 
+DEFAULT_LOG_MAX_MB = 64
+
+
+def rotate_if_large(path, max_mb=DEFAULT_LOG_MAX_MB) -> bool:
+    """The log grows with every request and is appended to across starts.  Called once, when the server starts and before
+    anything has opened the log: a log over `max_mb` MiB becomes `<log>.1` (the one before it is replaced), so the two never
+    hold much more than twice that.  `max_mb` 0 (the config's "log_max_mb": 0), a missing log or a symlink: nothing happens.
+    True when the log was moved."""
+    try:
+        limit = float(max_mb) * 1024 * 1024
+        if limit <= 0 or os.path.islink(path) or os.path.getsize(path) <= limit:
+            return False
+        os.replace(path, os.fspath(path) + ".1")
+        return True
+    except (OSError, TypeError, ValueError):
+        return False                                       # never fail a start over the log
+
+
 def open_append(path, encoding: str = "utf-8"):
     """A text file open for appending whose every write, also a child's through the inherited handle, lands at the end."""
     if os.name != "nt":

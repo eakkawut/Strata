@@ -297,6 +297,25 @@ inline constexpr size_t conversation_cache_swap_block_bytes(int mib) {
     return (size_t) mib << 20;
 }
 
+/// How many tokens `held` and `prompt` start with (tokens only).  For the log's account of a prompt that is read: a request
+/// resumes from a saved state (ConversationCache::best), not from this.
+template <class Held, class Token>
+int64_t conversation_common_start(const std::vector<Held>& held, const std::vector<Token>& prompt) {
+    const size_t lim = std::min(held.size(), prompt.size());
+    size_t k = 0;
+    while (k < lim && (int64_t) held[k] == (int64_t) prompt[k]) ++k;
+    return (int64_t) k;
+}
+
+/// The held conversation whose LIVE tokens share the longest start with a prompt - whatever its pictures, steering and
+/// checkpoints (ConversationCache::nearest, ConversationSpill::nearest).
+struct ConversationNearest {
+    int64_t common = 0;     ///< the tokens the two start with (0: no held conversation starts like the prompt)
+    size_t tokens = 0;      ///< that conversation's live tokens
+    uint64_t serial = 0;
+    int64_t held_id = -1;   ///< its token at `common` (-1: it ends there)
+};
+
 class ConversationCache {
 public:
     struct Match {
@@ -400,6 +419,18 @@ public:
     bool can_fit(size_t incoming, size_t held = 0) const {
         return enabled() && held <= budget_ && incoming <= budget_ - held &&
                entries_.size() < slots_ && bytes() <= budget_ - held - incoming;
+    }
+
+    /// For the log: the parked conversation nearest to `prompt` (see ConversationNearest); ties keep the first found.
+    template<class Token>
+    ConversationNearest nearest(const std::vector<Token>& prompt) const {
+        ConversationNearest m;
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            const auto& h = entries_[i].live.ids;
+            const int64_t k = conversation_common_start(h, prompt);
+            if (k > m.common) m = {k, h.size(), serials_[i], (size_t) k < h.size() ? (int64_t) h[(size_t) k] : -1};
+        }
+        return m;
     }
 
     template<class Token>

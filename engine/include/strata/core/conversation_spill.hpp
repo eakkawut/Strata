@@ -333,7 +333,7 @@ public:
             if (need > budget_.cap) { error = "larger than the whole SSD tier"; return false; }
             while (!budget_.reserve(need)) {
                 if (entries_.empty()) { error = "no room in the SSD tier"; return false; }
-                drop_locked(victim_locked(&image));   // a copy this one or a newer entry continued, then the least recently used
+                drop_for_room_locked(&image);   // a copy this one or a newer entry continued, then the least recently used
             }
             serial = next_serial_++;
             f = ns_.file_for(serial);
@@ -367,9 +367,9 @@ public:
         e.used = ++tick_;
         // the same conversation grown: an entry whose tokens are a prefix of this one's is served by this one in full
         for (size_t i = entries_.size(); i-- > 0;)
-            if (superseded_by(entries_[i], image)) drop_locked(i);
+            if (superseded_by(entries_[i], image)) { note_dropped_locked(i, Dropped::Why::superseded); drop_locked(i); }
         entries_.push_back(std::move(e));
-        while (budget_.over() && entries_.size() > 1) drop_locked(victim_locked(nullptr));   // (a file larger than its estimate)
+        while (budget_.over() && entries_.size() > 1) drop_for_room_locked(nullptr);   // (a file larger than its estimate)
         if (serial_out) *serial_out = serial;
         return true;
     }
@@ -400,6 +400,39 @@ public:
             for (const auto& c : e.checkpoints) consider(c, false);
         }
         return m;
+    }
+
+    /// For the log: the entry nearest to `prompt` (see ConversationNearest); ties keep the first found.
+    template <class Token>
+    ConversationNearest nearest(const std::vector<Token>& prompt) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        ConversationNearest m;
+        for (const Entry& e : entries_) {
+            const auto& h = e.live.ids;
+            const int64_t k = conversation_common_start(h, prompt);
+            if (k > m.common) m = {k, h.size(), e.serial, (size_t) k < h.size() ? (int64_t) h[(size_t) k] : -1};
+        }
+        return m;
+    }
+
+    /// For the log: an entry `put` removed - to make room (an older copy of a conversation that went on, else the least
+    /// recently used) or because the image just written serves it in full (superseded).  take_dropped() hands the ones since
+    /// the last call over; at most kDroppedKept are kept for a caller that never asks.
+    struct Dropped {
+        enum class Why { older_copy, least_recently_used, superseded };
+        Why why = Why::least_recently_used;
+        uint64_t serial = 0;
+        size_t tokens = 0;
+        uint64_t bytes = 0;
+    };
+    static constexpr size_t kDroppedKept = 64;
+    std::vector<Dropped> take_dropped() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return std::exchange(dropped_, {});
+    }
+    static const char* dropped_why(Dropped::Why w) {
+        return w == Dropped::Why::older_copy ? "an older copy of a conversation that went on"
+             : w == Dropped::Why::superseded ? "the conversation just written holds all of it" : "the least recently used";
     }
 
     /// Reads entry `serial` back into `out` (bounded by `limits`, the identity checked) and removes the entry.  False: `out` is
@@ -545,7 +578,8 @@ private:
     }
     /// The entry that goes when room is needed: the oldest one that `incoming` (the image being written) or an entry used after
     /// it continued (continued_by), else the least recently used.
-    size_t victim_locked(const SavedConversation* incoming) const {
+    size_t victim_locked(const SavedConversation* incoming, bool* older_copy = nullptr) const {
+        if (older_copy) *older_copy = true;
         for (size_t i = 0; i < entries_.size(); ++i) {
             const Entry& e = entries_[i];
 #ifdef STRATA_WITH_LOOP
@@ -563,7 +597,18 @@ private:
                     return i;
 #endif
         }
+        if (older_copy) *older_copy = false;
         return lru_locked();
+    }
+    void note_dropped_locked(size_t i, Dropped::Why why) {
+        if (dropped_.size() >= kDroppedKept) dropped_.erase(dropped_.begin());
+        dropped_.push_back({why, entries_.at(i).serial, entries_[i].live.ids.size(), entries_[i].bytes});
+    }
+    void drop_for_room_locked(const SavedConversation* incoming) {
+        bool older = false;
+        const size_t i = victim_locked(incoming, &older);
+        note_dropped_locked(i, older ? Dropped::Why::older_copy : Dropped::Why::least_recently_used);
+        drop_locked(i);
     }
     /// `e` is a prefix (equal or shorter) of `image`'s live tokens, same steering and pictures: `image` serves every resume `e` could
     static bool superseded_by(const Entry& e, const SavedConversation& image) {
@@ -711,7 +756,7 @@ private:
             budget_.used += f.e.bytes;
             entries_.push_back(std::move(f.e));
         }
-        while (budget_.over() && entries_.size() > 1) drop_locked(victim_locked(nullptr));   // (the cap is now smaller than what was kept)
+        while (budget_.over() && entries_.size() > 1) drop_for_room_locked(nullptr);   // (the cap is now smaller than what was kept)
         return entries_.size();
     }
     void drop_locked(size_t i) {
@@ -731,6 +776,7 @@ private:
     SpillNamespace ns_;
     SpillBudget budget_;
     std::vector<Entry> entries_;
+    std::vector<Dropped> dropped_;
     uint64_t next_serial_ = 1, tick_ = 0;
     int64_t turn_token_ = -1;
 };

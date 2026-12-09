@@ -6606,6 +6606,19 @@ class Service:
         rate = collections.deque(maxlen=32) if par else self.rate
         request_id = uuid.uuid4().hex[:12]
         setattr(cancel, "_strata_request_id", request_id)
+        # One line as a request arrives and one as it ends (below), with the id of the response the client gets: a client's
+        # or a proxy's log finds the request here, and the time of these lines finds it in the engine's log ("request at").
+        # Counts and settings only, never the prompt or the reply.
+        response_id = getattr(cancel, "_strata_response_id", None)
+        req_tag = f"{request_id} ({response_id})" if response_id else request_id
+        effort = sampling.get("reasoning_effort") if isinstance(sampling, dict) else None
+        try:
+            n_tools = len(tools) if tools else 0
+        except TypeError:
+            n_tools = 0
+        print(f"[strata] request {req_tag}: prompt {len(ids)} tokens, thinking {'on' if thinking else 'off'}"
+              f"{f', effort {effort}' if effort else ''}, {n_tools} tools, up to {max_new} new tokens"
+              f"{', a forced call' if force else ''}", flush=True)
         deadline = time.monotonic() + self.queue_timeout_s if self.queue_timeout_s is not None else None
         if deadline is not None:
             setattr(cancel, "_strata_queue_deadline", deadline)
@@ -7134,6 +7147,12 @@ class Service:
                             rate_txt = f"{rate:.1f} tok/s" if rate is not None else "no speed"
                             print(f"[strata] done: {n} tokens in {el:.0f} s ({rate_txt}) "
                                   f"({finish}, cancel={cancel.is_set()}){hit_msg}", flush=True)
+                            ft_s = f"{ft - st['started']:.1f} s" if ft and st.get("started") else "none"
+                            said = lambda v: "?" if v is None else v      # (an engine that does not report it)
+                            print(f"[strata] request {req_tag} ended: {finish}; prompt {len(ids)} tokens = "
+                                  f"{said(last.get('reused'))} reused + {said(last.get('prompt_read'))} read in "
+                                  f"{(last.get('prompt_ms') or 0.0) / 1000:.1f} s; {n} tokens out; first token after "
+                                  f"{ft_s}; {time.perf_counter() - waiting:.1f} s since it arrived", flush=True)
                             if finish == "length" and parser.state in ("reasoning", "rcall"):   # #530
                                 print("[strata] the reply reached max tokens while still thinking, so it has no "
                                       "answer: a thinking budget (reasoning_budget_tokens, in the request or in "
@@ -7407,6 +7426,7 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     """`run`: the events to send instead of Service.run's (run_with_mcp); its ("mcp", {...}) items become chunks with
     an empty delta and a `strata_mcp` field, which only the web app reads.  `force`: see Service.run."""
     cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
+    setattr(cancel, "_strata_response_id", cid)        # (Service._run's request lines name it: a client's log has this id)
     model = svc.model_for(req)
     # llama.cpp's flag, and its default: a client that wants prompt progress asks for it, and nothing changes for one
     # that does not.  Strata already sends a keep-alive comment on every PP line, so this only fills that line in.
@@ -7564,6 +7584,7 @@ def structured_chunks(chunks, validator):
 # ------------------------------------------------------------------------------------------------ Anthropic
 def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, deferred=False):
     mid = "msg_" + uuid.uuid4().hex[:24]
+    setattr(cancel, "_strata_response_id", mid)        # (Service._run's request lines name it: a client's log has this id)
     yield "message_start", {"type": "message_start", "message": {
         "id": mid, "type": "message", "role": "assistant", "model": svc.model_for(req), "content": [],
         "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": len(ids), "output_tokens": 0}}}
@@ -10056,6 +10077,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             ap.error("--batch-groups conflicts with the saved engine args")
         cfg["args"] = [*cfg["args"], "--batch-groups", a.batch_groups]
     lift_reasoning_effort_arg(cfg)
+    if cfg and cfg.get("log") and appendlog.rotate_if_large(cfg["log"], cfg.get("log_max_mb", appendlog.DEFAULT_LOG_MAX_MB)):
+        print(f"[strata] the log was over its size limit (\"log_max_mb\" in the config): the old one is {cfg['log']}.1", flush=True)
     if a.replicas is not None:
         cfg["replicas"] = a.replicas
     if a.split_serve is not None:
