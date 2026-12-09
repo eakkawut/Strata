@@ -20995,8 +20995,16 @@ int main(int argc, char** argv) {
             // start of this prompt wins as before)
             // The SSD tier (P2): a spilled conversation that gives this prompt a longer start than the session, a batch slot and
             // every RAM entry is read back (the session RESTORE's limits and RAM check); one that does not read back is dropped
-            // and the RAM tier's choice stands.  Never borrowed from (it comes back whole).
+            // and the RAM tier's choice stands.  It comes back whole when this prompt goes on with it.  When the prompt only
+            // starts with a checkpoint inside it (ConversationCache::borrows' rule: a NEW conversation that shares its system
+            // prompt and tools) and the tier keeps its entries (--conversation-spill-persist), the image read back is a donor:
+            // its K/V up to the checkpoint and the checkpoints on the way come over, then it is freed - the conversation stays
+            // on the SSD tier for its own next turn.  Taken whole it became the session's conversation for those few thousand
+            // tokens: its K/V was held against the RAM tier's budget until the next park, and the conversations in use left
+            // for the SSD to make room (GX10, 2026-12-09: 174,954 tokens read back for the 4,869 of a subagent's system
+            // prompt, the 115,603-token chat that was in use written out for it; 4 of 20 reads from the tier were such).
             bool from_ssd = false;
+            std::optional<strata::core::SavedConversation> ssd_donor;
             strata::core::ConversationCache::Match taken = parked;   // the match whose image is restored: RAM's, or the SSD tier's
             // 2c: a conversation the background writer still holds is still in RAM: when it serves this prompt best it is taken
             // back as it is (waiting for the one write in flight, if it is that one) and its SSD copy dropped - no read.
@@ -21044,6 +21052,12 @@ int main(int argc, char** argv) {
                 const auto sp = spill.best(ids, req_imgs, want_cvec);
 #endif
                 const auto sp_entry = sp.tokens > 0 ? spill.find(sp.serial) : std::nullopt;
+                bool sp_lends = false;   // (the rule of ConversationCache::borrows, on the entry's index)
+                if (sp_entry && !sp.live && spill.persistent()) {
+                    size_t deepest = 0;
+                    for (const auto& c : sp_entry->checkpoints) deepest = std::max(deepest, c.ids.size());
+                    sp_lends = (size_t) sp.tokens < deepest;
+                }
                 if (sp_entry && sp.tokens > std::max({resume, slot_tokens, parked.tokens}) && spill_id) {
                     const auto t0 = Clock::now();
                     const size_t sp_tokens = sp_entry->live.ids.size();
@@ -21079,7 +21093,8 @@ int main(int argc, char** argv) {
                                              "(this prompt starts with %lld of them); on SSD %zu, %llu MiB\n", sp_tokens,
                                      std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), (long long) sp.tokens,
                                      spill.size(), (unsigned long long) (spill.bytes() >> 20));
-                        incoming.emplace(std::move(image));
+                        if (sp_lends) ssd_donor.emplace(std::move(image));
+                        else incoming.emplace(std::move(image));
                         taken = sp;   // (the restore below resumes at the SSD entry's prefix, not at the RAM tier's)
                     } else {
                         std::fprintf(stderr, "strata serve: conversation cache: could not read %zu tokens back from the SSD tier "
@@ -21087,8 +21102,16 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            bool borrow = !from_ssd && stages.empty() && parked.tokens > std::max(resume, slot_tokens) &&
-                          conversations.borrows(parked);
+            // the match a borrow restores from, and its donor: a RAM-parked conversation (found again by its serial each
+            // time, a park in between can drop it) or the image read back from the SSD tier (serial 0: nothing to guard)
+            const strata::core::ConversationCache::Match donor_match =
+                ssd_donor ? strata::core::ConversationCache::Match{SIZE_MAX, taken.tokens, false, 0} : parked;
+            auto lender = [&]() -> const strata::core::SavedConversation* {
+                return ssd_donor ? &*ssd_donor : conversations.find(donor_match.serial);
+            };
+            bool borrow = ssd_donor.has_value() ||
+                          (!from_ssd && stages.empty() && parked.tokens > std::max(resume, slot_tokens) &&
+                           conversations.borrows(parked));
             if (!from_ssd && parked.tokens > std::max(resume, slot_tokens) && !borrow)
                 incoming.emplace(conversations.take(parked.index));
             if (incoming || borrow) slot_source = -1;
@@ -21157,13 +21180,14 @@ int main(int argc, char** argv) {
                 }
             }
             if (borrow) {
-                const strata::core::SavedConversation* donor = conversations.find(parked.serial);
+                const strata::core::SavedConversation* donor = lender();
                 if (donor == nullptr ||
                     !strata::core::conversation_snapshot_validate(*donor, ss, g, use_mtp ? &mtp.kv_state() : nullptr,
                                                                   err)) {
                     std::fprintf(stderr, "strata serve: conversation cache: cannot borrow from a parked conversation "
                                          "(%s)\n", err.empty() ? "gone" : err.c_str());
                     borrow = false;
+                    ssd_donor.reset();   // (an image from the SSD tier that does not fit this session: the prompt is read)
                     err.clear();
                 }
             }
@@ -21350,7 +21374,7 @@ int main(int argc, char** argv) {
                 if (!swapped_parked) err.clear();
             }
             if (borrow && !keep_branch && park_worth) {
-                conversations.guard(parked.serial);   // parking the outgoing conversation must not evict the donor
+                conversations.guard(donor_match.serial);   // parking the outgoing conversation must not evict the donor
                 const bool parked_ok = park_current(0);
                 const bool blocked = conversations.guard_blocked();
                 conversations.unguard();
@@ -21364,7 +21388,10 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: conversation cache: no room beside the parked conversation "
                                          "this request starts with; taking it instead of borrowing\n");
                     borrow = false;
-                    if (const size_t at = conversations.index_of(parked.serial); at != SIZE_MAX)
+                    if (ssd_donor) {   // (not reached: nothing is guarded for a donor outside the cache; whole, as before)
+                        incoming.emplace(std::move(*ssd_donor));
+                        ssd_donor.reset();
+                    } else if (const size_t at = conversations.index_of(donor_match.serial); at != SIZE_MAX)
                         incoming.emplace(conversations.take(at));
                     if (!park_current(incoming ? incoming->bytes() : 0)) {
                         std::printf("ERR %s\n", err.c_str());
@@ -21475,7 +21502,7 @@ int main(int argc, char** argv) {
             }
             if (borrow) {
                 const auto t0 = Clock::now();
-                const strata::core::SavedConversation* donor = conversations.find(parked.serial);   // still parked
+                const strata::core::SavedConversation* donor = lender();   // still parked (or the image off the SSD tier)
                 // #7648: the donor can be dropped between the check above and this line - the outgoing conversation's
                 // park drops the copies this request supersedes (drop_superseded), and only one of that park's paths
                 // guards this one (borrow && !keep_branch && park_worth).  That first check already treats a donor that
@@ -21487,7 +21514,7 @@ int main(int argc, char** argv) {
                     borrow = false;
                     err.clear();
                 } else {
-                if (strata::core::conversation_snapshot_restore_prefix(*donor, parked.tokens, ss, g,
+                if (strata::core::conversation_snapshot_restore_prefix(*donor, donor_match.tokens, ss, g,
                                                                        use_mtp ? &mtp.kv_state() : nullptr, err) !=
                         strata::core::ConversationRestore::restored) {
                     // validated above and guarded while parking: a failure here is fatal, as for a whole restore
@@ -21496,23 +21523,25 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 // the donor's checkpoints on this prompt's path, copied: the donor keeps its own (the one at
-                // parked.tokens is mounted below, as for any checkpoint resume)
+                // donor_match.tokens is mounted below, as for any checkpoint resume)
                 checks.clear();
                 for (const ConvCheckpoint& c : donor->checkpoints)
-                    if ((int64_t) c.ids.size() <= parked.tokens && starts_with(c.ids, c.imgs)) checks.push_back(c);
+                    if ((int64_t) c.ids.size() <= donor_match.tokens && starts_with(c.ids, c.imgs)) checks.push_back(c);
                 for (const ConvCheckpoint& c : checks)
-                    if ((int64_t) c.ids.size() == parked.tokens) { live = c.ids; live_imgs = c.imgs; }
+                    if ((int64_t) c.ids.size() == donor_match.tokens) { live = c.ids; live_imgs = c.imgs; }
                 cvec_cached = donor->cvec;
 #ifdef STRATA_WITH_LOOP
                 loop_key_cached = donor->loop_key;
 #endif
-                resume = parked.tokens;
+                resume = donor_match.tokens;
                 from_live = false;
                 conversations.count_borrow();
-                std::fprintf(stderr, "strata serve: conversation cache: borrowed %lld tokens from a parked "
-                             "conversation, which stays parked, in %.1f ms; parked=%zu bytes=%zu borrowed=%zu\n",
-                             (long long) resume, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                std::fprintf(stderr, "strata serve: conversation cache: borrowed %lld tokens from a %s, in %.1f ms; "
+                                     "parked=%zu bytes=%zu borrowed=%zu\n", (long long) resume,
+                             ssd_donor ? "conversation on the SSD tier, which stays there" : "parked conversation, which stays parked",
+                             std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                              conversations.size(), conversations.bytes(), conversations.borrowed());
+                ssd_donor.reset();   // (the image read back: only its start was needed)
                 }
             }
             if (incoming) {
