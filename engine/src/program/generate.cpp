@@ -17907,6 +17907,7 @@ int main(int argc, char** argv) {
         double bt_wait0 = 0, bt_pool0 = 0;
         int64_t bt_miss0 = 0, bt_hits0 = 0, bt_pcie0 = 0;
         int64_t bt_windows = 0, bt_rows = 0, bt_tokens = 0, bt_accepted = 0;   // bt_accepted: --batch-mtp proposals taken
+        int64_t bt_windows_run = 0;   // every window since the start: the timing line resets bt_windows, a count across it must not
         int64_t pipe_rows = 0;   // the pipelined groups' rows, never reset (bt_rows restarts when the slots go idle)
         // per stage (0 = CUDA0's verifier): the GPU-reach wait and pool time when the timed windows began; and the routed
         // (token, expert) entries the CPU and the PCIe share had served by then (bt_hits0 holds the VRAM entries)
@@ -18531,6 +18532,7 @@ int main(int argc, char** argv) {
             bt_run += msd(w0, w1);
             bt_commit += msd(w1, w2);
             ++bt_windows;
+            ++bt_windows_run;
             ++co_windows;
             for (int a = 0; a < A; ++a) {
                 bt_rows += keep[active[a]];
@@ -19418,6 +19420,7 @@ int main(int argc, char** argv) {
                     rows_wait = nullptr;
                 }
                 ++bt_windows;
+                ++bt_windows_run;
                 ++co_windows;
                 ++pa_windows;
                 G.inflight = false;
@@ -22534,7 +22537,7 @@ int main(int argc, char** argv) {
                         in_cv.notify_all();
                     });
                     bool step_ok = true;
-                    int64_t windows0 = bt_windows;
+                    const int64_t windows0 = bt_windows_run;
                     const auto tc = Clock::now();
                     while (!done.load(std::memory_order_acquire)) {
                         if (step_ok && batch_on()) {
@@ -22560,7 +22563,7 @@ int main(int argc, char** argv) {
                     conc_read = false;
                     std::fprintf(stderr, "strata batch: read %lld tokens on a thread of its own in %.0f ms; the slots ran %lld windows meanwhile\n",
                                  (long long) (r - q), std::chrono::duration<double, std::milli>(Clock::now() - tc).count(),
-                                 (long long) (bt_windows - windows0));
+                                 (long long) (bt_windows_run - windows0));
                     if (!step_ok) {
                         batch_fatal = true;
                         e = "a batch window failed";
