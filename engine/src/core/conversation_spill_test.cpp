@@ -236,6 +236,80 @@ int main() {
     std::string err;
     check(!SpillNamespace().open(root / "notes.txt" / "sub", err) && !err.empty(), "a root that cannot be a folder is refused with a reason");
 
+    {   // when room is needed, an older copy of a conversation that went on goes before the least recently used entry
+        // (2026-12-09: a client that sends the reply back without its reasoning never extends the copy exactly, so the
+        // exact-prefix rule kept every copy and the tier lost the conversations that were merely idle)
+        const int32_t T = 99;   // the turn token
+        auto img = [](std::vector<int32_t> ids) {
+            SavedConversation s;
+            s.live.ids = std::move(ids);
+            s.live.gdn.assign(1 << 20, 3);
+            s.cvec = true;
+            return s;
+        };
+        const SessionFileIdentity A{0xc3, 1};
+        const uint64_t cap = uint64_t(5) << 20;   // three entries
+        const std::vector<int32_t> idle{T, 50, 51, T, 52, T, 53};                 // another chat, the least recently used
+        const std::vector<int32_t> v1{T, 1, 2, T, 3, T, 7, 8};                    // a chat: system, user, the reply as the engine wrote it
+        const std::vector<int32_t> v2{T, 1, 2, T, 3, T, 9, T, 4, T, 7};           // its next turn: the reply came back changed
+        const std::vector<int32_t> sibling{T, 1, 2, T, 30, T, 31};                // shares the system prompt only
+        const std::vector<int32_t> fresh{T, 60, T, 61, T, 62};
+        auto has = [](ConversationSpill& s, std::vector<int32_t> ids) {
+            const size_t n = ids.size();
+            ids.push_back(0);
+            return s.best(ids, {}, true).tokens == n;
+        };
+        std::error_code ec2;
+        std::string e;
+        {   // an entry written later continued the copy: the copy goes, the idle chat stays
+            const fs::path root = fs::temp_directory_path() / ("strata-spill-copies-" + std::to_string(std::random_device{}()));
+            ConversationSpill s;
+            s.set_turn_token(T);
+            check(s.open(root, cap, e) && s.put(img(idle), A, e) && s.put(img(v1), A, e) && s.put(img(v2), A, e) && s.size() == 3,
+                  "copies: the idle chat, a chat and its next turn fill the tier");
+            check(s.put(img(fresh), A, e) && s.size() == 3, "copies: a fourth entry at the cap");
+            check(has(s, idle) && has(s, v2) && has(s, fresh) && !has(s, v1), "copies: the older copy went, not the idle chat");
+            // nothing left is a copy of something newer: the least recently used goes (the idle chat), a sibling does not count
+            check(s.put(img(sibling), A, e) && s.size() == 3 && !has(s, idle) && has(s, v2) && has(s, fresh) && has(s, sibling),
+                  "copies: without a copy the least recently used goes");
+            check(s.put(img({T, 70, T, 71}), A, e) && s.size() == 3 && !has(s, v2) && has(s, sibling),
+                  "copies: a chat sharing only the system prompt is not a copy (the least recently used went)");
+            s.close();
+            fs::remove_all(root, ec2);
+        }
+        {   // the image being written is the one that continued the copy
+            const fs::path root = fs::temp_directory_path() / ("strata-spill-copies-" + std::to_string(std::random_device{}()));
+            ConversationSpill s;
+            s.set_turn_token(T);
+            check(s.open(root, cap, e) && s.put(img(idle), A, e) && s.put(img(v1), A, e) && s.put(img(fresh), A, e) && s.size() == 3,
+                  "copies (incoming): three entries");
+            check(s.put(img(v2), A, e) && s.size() == 3 && has(s, idle) && has(s, fresh) && has(s, v2) && !has(s, v1),
+                  "copies (incoming): the copy the new image continued went, not the idle chat");
+            s.close();
+            fs::remove_all(root, ec2);
+        }
+        {   // an older copy written AFTER the longer one (a parked state kept at the stop) does not make the longer one a copy
+            const fs::path root = fs::temp_directory_path() / ("strata-spill-copies-" + std::to_string(std::random_device{}()));
+            ConversationSpill s;
+            s.set_turn_token(T);
+            check(s.open(root, cap, e) && s.put(img(v2), A, e) && s.put(img(idle), A, e) && s.put(img(v1), A, e) && s.size() == 3,
+                  "copies (order): the longer one first, the shorter one last");
+            check(s.put(img(fresh), A, e) && s.size() == 3 && !has(s, v2) && has(s, idle) && has(s, v1),
+                  "copies (order): no entry used after it continued any of them: the least recently used went");
+            s.close();
+            fs::remove_all(root, ec2);
+        }
+        {   // no turn token: the order is the least recently used, as before
+            const fs::path root = fs::temp_directory_path() / ("strata-spill-copies-" + std::to_string(std::random_device{}()));
+            ConversationSpill s;
+            check(s.open(root, cap, e) && s.put(img(idle), A, e) && s.put(img(v1), A, e) && s.put(img(v2), A, e) && s.size() == 3,
+                  "copies (no turn token): three entries");
+            check(s.put(img(fresh), A, e) && s.size() == 3 && !has(s, idle) && has(s, v1) && has(s, v2),
+                  "copies (no turn token): the least recently used went");
+            s.close();
+            fs::remove_all(root, ec2);
+        }
+    }
     // the entries: written as session files, the oldest go first, matched like the RAM cache, read back exactly
     {
         auto img = [](std::vector<int32_t> ids, uint8_t fill, std::vector<int32_t> ckpt = {}) {

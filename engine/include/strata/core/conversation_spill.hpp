@@ -303,6 +303,9 @@ public:
         }
         return ok;
     }
+    /// --turn-token (the token every turn of a prompt starts with), for the order entries go in when room is needed (victim_locked).
+    /// Not set (< 0): only the least recently used order.  Set it before open(), which may already drop entries.
+    void set_turn_token(int64_t t) { std::lock_guard<std::mutex> lk(mu_); turn_token_ = t; }
     bool persistent() const { std::lock_guard<std::mutex> lk(mu_); return ns_.persistent(); }
     bool enabled() const { std::lock_guard<std::mutex> lk(mu_); return enabled_locked(); }
     size_t size() const { std::lock_guard<std::mutex> lk(mu_); return entries_.size(); }
@@ -330,10 +333,7 @@ public:
             if (need > budget_.cap) { error = "larger than the whole SSD tier"; return false; }
             while (!budget_.reserve(need)) {
                 if (entries_.empty()) { error = "no room in the SSD tier"; return false; }
-                size_t victim = SIZE_MAX;   // an entry this one extends goes first (it would go anyway), then the least recently used
-                for (size_t i = 0; i < entries_.size() && victim == SIZE_MAX; ++i)
-                    if (superseded_by(entries_[i], image)) victim = i;
-                drop_locked(victim != SIZE_MAX ? victim : lru_locked());
+                drop_locked(victim_locked(&image));   // a copy this one or a newer entry continued, then the least recently used
             }
             serial = next_serial_++;
             f = ns_.file_for(serial);
@@ -369,7 +369,7 @@ public:
         for (size_t i = entries_.size(); i-- > 0;)
             if (superseded_by(entries_[i], image)) drop_locked(i);
         entries_.push_back(std::move(e));
-        while (budget_.over() && entries_.size() > 1) drop_locked(lru_locked());   // (a file larger than its estimate)
+        while (budget_.over() && entries_.size() > 1) drop_locked(victim_locked(nullptr));   // (a file larger than its estimate)
         if (serial_out) *serial_out = serial;
         return true;
     }
@@ -503,6 +503,67 @@ private:
         for (size_t i = 1; i < entries_.size(); ++i)
             if (entries_[i].used < entries_[b].used) b = i;
         return b;
+    }
+    /// `e` is an older copy of a conversation that went on as `ids`: the tokens `ids` follow `e`'s live tokens through its whole
+    /// prompt and into its last turn (the reply the engine wrote), or to their end.  A client that sends a reply back changed -
+    /// without its reasoning, as Claude Code and Hermes do - never sends `e`'s last turn again as the engine holds it, so the
+    /// exact-prefix rule (superseded_by) never sees these copies, and with --conversation-spill-persist, where a read leaves the
+    /// entry in place, each time a long conversation left RAM one more copy of it stayed on the SSD: on 2026-12-09 a 40 GB tier
+    /// held 80 minutes of use, 13.5 GB of it such copies, and a conversation idle for three hours had gone (it read 107K tokens
+    /// again).  What `e` still holds that the newer copy may not is its checkpoints further back, so such a copy is not deleted
+    /// at once (a rewind or a branch can still resume from one): it only goes before any other entry when room is needed.
+    /// Same steering and pictures; without a turn token only the exact prefix counts.
+#ifdef STRATA_WITH_LOOP
+    static bool continued_by(const Entry& e, const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs,
+                             bool cvec, uint64_t loop_key, int64_t turn_token) {
+        if (e.loop_key != loop_key) return false;
+#else
+    static bool continued_by(const Entry& e, const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs,
+                             bool cvec, int64_t turn_token) {
+#endif
+        const size_t n = e.live.ids.size();
+        if (n == 0 || e.cvec != cvec) return false;
+        const size_t m = std::min(n, ids.size());
+        const size_t c = (size_t) (std::mismatch(e.live.ids.begin(), e.live.ids.begin() + (std::ptrdiff_t) m, ids.begin()).first -
+                                   e.live.ids.begin());   // the tokens the two share from the start
+        if (c < n) {   // not `e` whole: then into its last turn, no turn of `e` starts where they differ or after
+            if (turn_token < 0 || c == 0) return false;
+            for (size_t i = c; i < n; ++i)
+                if (e.live.ids[i] == turn_token) return false;
+            bool turn = false;   // (and `e` has turns at all: a turn starts in what they share)
+            for (size_t i = c; i-- > 0 && !turn;) turn = e.live.ids[i] == turn_token;
+            if (!turn) return false;
+        }
+        for (const auto& k : e.live.imgs) {   // its pictures are the first ones of the newer copy's
+            bool found = false;
+            for (const auto& q : imgs) if (q == k) { found = true; break; }
+            if (!found) return false;
+        }
+        size_t within = 0;
+        for (const auto& q : imgs) if (q.start < (int64_t) c) ++within;
+        return within == e.live.imgs.size();
+    }
+    /// The entry that goes when room is needed: the oldest one that `incoming` (the image being written) or an entry used after
+    /// it continued (continued_by), else the least recently used.
+    size_t victim_locked(const SavedConversation* incoming) const {
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            const Entry& e = entries_[i];
+#ifdef STRATA_WITH_LOOP
+            if (incoming && continued_by(e, incoming->live.ids, incoming->live.imgs, incoming->cvec, incoming->loop_key, turn_token_))
+                return i;
+            for (size_t j = 0; j < entries_.size(); ++j)
+                if (j != i && entries_[j].used > e.used &&
+                    continued_by(e, entries_[j].live.ids, entries_[j].live.imgs, entries_[j].cvec, entries_[j].loop_key, turn_token_))
+                    return i;
+#else
+            if (incoming && continued_by(e, incoming->live.ids, incoming->live.imgs, incoming->cvec, turn_token_)) return i;
+            for (size_t j = 0; j < entries_.size(); ++j)
+                if (j != i && entries_[j].used > e.used &&
+                    continued_by(e, entries_[j].live.ids, entries_[j].live.imgs, entries_[j].cvec, turn_token_))
+                    return i;
+#endif
+        }
+        return lru_locked();
     }
     /// `e` is a prefix (equal or shorter) of `image`'s live tokens, same steering and pictures: `image` serves every resume `e` could
     static bool superseded_by(const Entry& e, const SavedConversation& image) {
@@ -650,7 +711,7 @@ private:
             budget_.used += f.e.bytes;
             entries_.push_back(std::move(f.e));
         }
-        while (budget_.over() && entries_.size() > 1) drop_locked(lru_locked());   // (the cap is now smaller than what was kept)
+        while (budget_.over() && entries_.size() > 1) drop_locked(victim_locked(nullptr));   // (the cap is now smaller than what was kept)
         return entries_.size();
     }
     void drop_locked(size_t i) {
@@ -671,6 +732,7 @@ private:
     SpillBudget budget_;
     std::vector<Entry> entries_;
     uint64_t next_serial_ = 1, tick_ = 0;
+    int64_t turn_token_ = -1;
 };
 
 /// The best prefix a parked image gives `prompt`, by the RAM cache's rule (its live state or a checkpoint, same pictures, same
