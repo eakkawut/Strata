@@ -103,20 +103,85 @@ int main() {
         }
         check(same, "a batch window's rows equal each slot's own window");
     }
+    // the reasoning is never biased: every pick between the markers is open, and the answer starts closed
+    {
+        const BiasGateMarks mk{48, 49};
+        const int32_t win[] = {48, 3, 5, 49, 5, 7, 5, 5, 5};   // <think> H x </think> x H x x x
+        const uint64_t open = bias_gate_rows(kBiasGateFar, win, 9, listed.data(), V, 2, mk);
+        check(open == 0b001100111, "open inside the reasoning, closed after it until a listed token of the answer");
+        check(bias_gate_rows(kBiasGateFar, win, 9, listed.data(), V, 2) == 0b001100110, "without markers the same tokens are an ordinary reply");
+        check(bias_gate_step(kBiasGateThinking, 3, listed.data(), V, mk) == kBiasGateThinking, "a listed token inside the reasoning does not start a reach");
+        check(bias_gate_step(kBiasGateThinking, 49, listed.data(), V, mk) == kBiasGateFar, "the end marker closes the gate");
+        check(bias_gate_step(5, 48, listed.data(), V, mk) == kBiasGateThinking, "the open marker opens it, wherever it is fed");
+        check(bias_gate_open(kBiasGateThinking, 0), "reach 0 is open even with no window");
+    }
+    // the serve loop's track against the definition: a random reply with reasoning, consumed window by window
+    for (int round = 0; round < 300; ++round) {
+        const BiasGateMarks mk{48, 49};
+        const int window = (int) (rng() % 24);   // 0 too: the reasoning is still unbiased
+        const size_t P = 20 + rng() % 30;        // the prompt, then the reply
+        std::vector<int32_t> ids(P);
+        for (auto& t : ids) t = (int32_t) (rng() % 40);
+        const int kind = (int) (rng() % 3);      // the template ends with <think>, with <think> x </think>, or with neither
+        if (kind == 0) ids[P - 1] = 48;
+        if (kind == 1) { ids[P - 3] = 48; ids[P - 1] = 49; }
+        const int64_t reply0 = (int64_t) P - (rng() % 2);   // the last prompt token may be the fed-back head
+        const size_t N = P + 1 + rng() % 200;
+        bool ended = kind != 0;
+        while (ids.size() < N) {
+            int32_t t = (rng() % 7 == 0) ? kListed[rng() % 4] : (int32_t) (rng() % 40);
+            if (!ended && rng() % 25 == 0) { t = 49; ended = true; }
+            ids.push_back(t);
+        }
+        // the definition: walk every token from the look-back on
+        std::vector<uint8_t> want(N + 1, 0);
+        {
+            bool thinking = false;
+            int64_t c0 = reply0;
+            for (int64_t i = std::max<int64_t>(0, reply0 - kBiasGateLookBack); i <= (int64_t) N; ++i) {
+                if (i >= reply0) {   // the pick after ids[0..i)
+                    bool open = thinking;
+                    for (int64_t back = 1; !open && back <= window && i - back >= c0; ++back) open = listed[(size_t) ids[(size_t) (i - back)]] != 0;
+                    want[(size_t) i] = open;
+                }
+                if (i == (int64_t) N) break;
+                if (ids[(size_t) i] == 48) thinking = true;
+                else if (thinking && ids[(size_t) i] == 49) { thinking = false; c0 = std::max(c0, i + 1); }
+            }
+        }
+        BiasGateTrack g;
+        bool same = true;
+        size_t c = (size_t) reply0;
+        while (c < N) {
+            const int Tw = (int) std::min<size_t>(1 + rng() % 16, N - c);
+            const int64_t reach0 = bias_gate_track_reach(g, ids.data(), (int64_t) c, reply0, listed.data(), V, window, mk);
+            const uint64_t open = bias_gate_rows(reach0, ids.data() + c, Tw, listed.data(), V, window, mk);
+            for (int t = 0; t < Tw; ++t) same = same && (((open >> t) & 1) != 0) == (want[c + (size_t) t + 1] != 0);
+            c += 1 + rng() % (size_t) Tw;
+        }
+        check(same, "the track and the window rows equal the definition with reasoning markers");
+        BiasGateTrack early;
+        check(bias_gate_track_reach(early, ids.data(), reply0 - 1, reply0, listed.data(), V, window, mk) == kBiasGateFar && !early.started,
+              "a state that has not reached its reply is closed and not tracked");
+    }
     // the list file
     {
-        std::vector<float> bias; std::vector<uint8_t> l; std::string err;
-        check(parse_bias_list("# Han\n3\n 7 \r\n\n11 # three\n40", V, -4.0f, bias, l, err), "a list with comments and blank lines parses");
+        std::vector<float> bias; std::vector<uint8_t> l; std::string err; BiasGateMarks mk;
+        check(parse_bias_list("# Han\nthink 48 49\n3\n", V, -4.0f, bias, l, mk, err) && mk.on() && mk.think_open == 48 && mk.think_end == 49,
+              "the think line names the reasoning markers");
+        for (const char* bad : {"think 48\n3\n", "think 48 48\n3\n", "think 48 50\n3\n", "think 3 49\n3\n", "think 48 49\nthink 48 49\n3\n", "think a b\n3\n", "think 48 49 1\n3\n"})
+            check(!parse_bias_list(bad, V, -4.0f, bias, l, mk, err) && !mk.on(), "a bad think line is refused");
+        check(parse_bias_list("# Han\n3\n 7 \r\n\n11 # three\n40", V, -4.0f, bias, l, mk, err) && !mk.on(), "a list with comments and blank lines parses");
         check(bias.size() == (size_t) V && l.size() == (size_t) V && bias[3] == -4.0f && bias[7] == -4.0f && bias[11] == -4.0f && bias[40] == -4.0f &&
               bias[4] == 0.0f && l[3] == 1 && l[4] == 0, "listed tokens get the value, the others 0");
-        check(parse_bias_list("3\n", V, -100.0f, bias, l, err) && std::isinf(bias[3]) && bias[3] < 0, "-100 is a ban");
+        check(parse_bias_list("3\n", V, -100.0f, bias, l, mk, err) && std::isinf(bias[3]) && bias[3] < 0, "-100 is a ban");
         for (const char* bad : {"", "# only a comment\n", "3\n3\n", "50\n", "-1\n", "3:-4\n", "x\n", "1234567890\n"})
-            check(!parse_bias_list(bad, V, -4.0f, bias, l, err) && bias.empty() && l.empty() && !err.empty(), "a bad list is refused");
+            check(!parse_bias_list(bad, V, -4.0f, bias, l, mk, err) && bias.empty() && l.empty() && !err.empty(), "a bad list is refused");
         for (float bad : {0.0f, 1.0f, -100.5f, std::numeric_limits<float>::quiet_NaN()})
-            check(!parse_bias_list("3\n", V, bad, bias, l, err), "a value that does not push down is refused");
+            check(!parse_bias_list("3\n", V, bad, bias, l, mk, err), "a value that does not push down is refused");
         std::string all;
         for (int i = 0; i < V; ++i) all += std::to_string(i) + "\n";
-        check(!parse_bias_list(all, V, -4.0f, bias, l, err), "the entire vocabulary is refused");
+        check(!parse_bias_list(all, V, -4.0f, bias, l, mk, err), "the entire vocabulary is refused");
     }
     std::printf("bias_gate_test: %d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;

@@ -1047,20 +1047,33 @@ bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) 
 // The rows of a solo window that the gate opens (core/bias_gate.hpp): 0 when the request's bias is not gated.
 uint64_t Verifier::gate_open_rows(int T, const int32_t* tokens) const {
     if (gate_listed_ == nullptr || gate_reach_ < 0 || sampling_.logit_bias == nullptr || tokens == nullptr) return 0;
-    return strata::core::bias_gate_rows(gate_reach_, tokens, T, gate_listed_, n_vocab_, gate_window_);
+    return strata::core::bias_gate_rows(gate_reach_, tokens, T, gate_listed_, n_vocab_, gate_window_, gate_marks_);
 }
 
-// A solo window whose rows are partly open: the window was drawn with the bias, and each run of open rows is drawn
-// again without it.  A row's draw is its own - Philox(seed, pos0 + t), its own history row - so the second draw of
-// rows [a, b) is exactly what a window made of those rows alone would draw (the batch path draws every row this way).
-// The exact-match rule judges those rows, also under STRATA_SPEC_PROB.
+// A greedy window under the gated bias: the rows whose own argmax token (h_out_, already synced) is a listed token at
+// a closed row.  Only those rows can differ from the window's argmax: the bias lowers listed tokens and nothing else,
+// so the argmax of a row that did not pick one is the same token with the bias.
+uint64_t Verifier::gate_redo_rows(int T, uint64_t open, int row0) const {
+    uint64_t redo = 0;
+    for (int t = 0; t < T && t < 64; ++t)
+        if (((open >> t) & 1) == 0 &&
+            strata::core::bias_gate_listed(((volatile int32_t*) h_out_)[row0 + t], gate_listed_, n_vocab_))
+            redo |= UINT64_C(1) << t;
+    return redo;
+}
+
+// Rows of a solo window drawn again with `sp` (bit t of `open` = row t).  Two callers: a window whose rows are partly
+// open was drawn with the bias and its open rows are drawn again without it; a greedy window under the gated bias
+// kept its argmax tokens and the closed rows that picked a listed token are drawn with it.  A row's draw is its own -
+// Philox(seed, pos0 + t), its own history row - so the second draw of rows [a, b) is exactly what a window made of
+// those rows alone would draw (the batch path draws every row this way).  The exact-match rule judges those rows,
+// also under STRATA_SPEC_PROB.
 void Verifier::redraw_open_rows(int T, int64_t pos0, uint64_t open, const strata::kernels::SamplerParams& sp) {
     for (int a = 0; a < T && a < 64;) {
         if (((open >> a) & 1) == 0) { ++a; continue; }
         int b = a;
         while (b < T && b < 64 && ((open >> b) & 1) != 0) ++b;
-        strata::kernels::SamplerParams s2 = sp;
-        s2.logit_bias = nullptr;
+        strata::kernels::SamplerParams s2 = sp;   // (the caller chose the bias: none for open rows, the request's for a greedy redo)
         s2.counter = (uint64_t) (pos0 + a);
         strata::kernels::sample_tokens(head_logits_ + (size_t) a * (size_t) n_vocab_, b - a, (int) n_vocab_,
                                        hist_d_ != nullptr ? hist_d_ + (size_t) a * (size_t) hist_len_ : nullptr, hist_len_, s2,
@@ -5372,7 +5385,23 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         return true;
     }
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
-    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
+    // A greedy request whose only reason to sample is the gated standing bias keeps the window's own argmax tokens
+    // (the path of a request without a bias, at its speed and with its tokens): a row is drawn with the bias only
+    // when its argmax is a listed token where the gate is closed.
+    const bool gate_lazy = head_sampling_ && !measure && !sampled && hist_d_ == nullptr && sampling_.logit_bias != nullptr &&
+                           gate_listed_ != nullptr && gate_reach_ >= 0;
+    if (gate_lazy) {
+        const uint64_t redo = gate_redo_rows(T, gate_open_rows(T, tokens));
+        if (redo != 0) {
+            ensure_full_logits(T, false);
+            ensure_head_logits(T);
+            redraw_open_rows(T, pos0, redo, sampling_);   // greedy with the bias: the best token once the listed ones are lowered
+            if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+                err = "verify: the head sampling failed";
+                return false;
+            }
+        }
+    } else if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
         ensure_full_logits(T, false);
         ensure_head_logits(T);
         SamplerParams sp = sampling_;
@@ -5413,7 +5442,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
         if (judged) ++spec_windows;
         else sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
-        if (gate_open != 0 && gate_open != gate_all) redraw_open_rows(T, pos0, gate_open, sp);
+        if (gate_open != 0 && gate_open != gate_all) {
+            SamplerParams open_sp = sp;
+            open_sp.logit_bias = nullptr;
+            redraw_open_rows(T, pos0, gate_open, open_sp);
+        }
         if (cudaStreamSynchronize(cs_) != cudaSuccess) {   // m_out_ is the mapped h_out_: synced, it is readable
             err = "verify: the head sampling failed";
             return false;
@@ -7120,7 +7153,7 @@ bool Verifier::slot_row_gate_open(int t) const {
     const int slot = last_rows_[t];
     if (gate_listed_ == nullptr || slot < 0 || slot >= (int) slot_gate_reach_.size() || slot_gate_reach_[(size_t) slot] < 0) return false;
     return strata::core::bias_gate_slot_row_open(slot_gate_reach_[(size_t) slot], last_rows_, last_tokens_, t, gate_listed_, n_vocab_,
-                                                 gate_window_);
+                                                 gate_window_, gate_marks_);
 }
 
 int Verifier::slot_row_draw(int S, int t, strata::kernels::SamplerParams& sp, const int32_t*& hist, int& hlen, std::vector<int32_t>& hrows,
@@ -7177,6 +7210,10 @@ bool Verifier::sample_rows(int S, std::string& err) {
         if (sp.logit_bias != nullptr && slot_row_gate_open(t)) sp.logit_bias = nullptr;   // the gated bias: an open row is a row without it
         const bool pen = sp.penalty_last_n > 0 && (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
         if ((sp.greedy || sp.temperature <= 0.0f) && !pen && !sp.logit_bias) continue;
+        // a greedy slot under the gated bias keeps the window's argmax (h_out_, synced before this call) unless that is a listed token
+        if ((sp.greedy || sp.temperature <= 0.0f) && !pen && gate_listed_ != nullptr && last_rows_[t] >= 0 &&
+            last_rows_[t] < (int) slot_gate_reach_.size() && slot_gate_reach_[(size_t) last_rows_[t]] >= 0 && gate_redo_rows(1, 0, t) == 0)
+            continue;
         sp.counter = (uint64_t) last_pos_b_[t];
         if (!pen) sp.penalty_last_n = 0;
         else max_hlen = std::max(max_hlen, std::min(sp.penalty_last_n, kSlotHistMax));

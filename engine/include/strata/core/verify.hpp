@@ -186,12 +186,14 @@ public:
     bool set_logit_bias(const std::vector<float>& bias, std::string& err);
     /// THE GATED BIAS (core/bias_gate.hpp; the server's standing bias, --bias-file).  `listed` marks the tokens the
     /// bias pushes down (n_vocab bytes that outlive the verifier), `window` how many reply tokens a listed token keeps
-    /// the gate open for.  A pick that follows a listed token within the window is drawn WITHOUT the bias.  Null or 0
-    /// switches gating off for every request.
-    void set_bias_gate(const uint8_t* listed, int window) {
-        gate_listed_ = window > 0 ? listed : nullptr;
+    /// the gate open for.  A pick that follows a listed token within the window is drawn WITHOUT the bias, and so is
+    /// every pick between the reasoning markers `marks` (when the list names them).  Null switches gating off for every
+    /// request; window 0 with markers still leaves the reasoning unbiased.
+    void set_bias_gate(const uint8_t* listed, int window, strata::core::BiasGateMarks marks = {}) {
+        gate_listed_ = (window > 0 || marks.on()) ? listed : nullptr;
         gate_window_ = gate_listed_ != nullptr ? window : 0;
-        if (next_) next_->set_bias_gate(listed, window);
+        gate_marks_ = marks;
+        if (next_) next_->set_bias_gate(listed, window, marks);
     }
     /// The solo request's reach before the next window (`bias_gate_reach` of the reply the state has consumed, the
     /// fed-back head not included); below 0 = this request's bias is not gated.  Set before every window of a
@@ -698,7 +700,9 @@ private:
     float* logit_bias_device_ = nullptr;
     const uint8_t* gate_listed_ = nullptr;   ///< set_bias_gate: the tokens the standing bias pushes down (null = no gating)
     int gate_window_ = 0;
+    strata::core::BiasGateMarks gate_marks_;  ///< the template's reasoning markers (the reasoning is never biased)
     int64_t gate_reach_ = -1;                ///< set_bias_gate_reach: the solo request's reach before the next window (< 0 = not gated)
+    uint64_t gate_redo_rows(int T, uint64_t open, int row0 = 0) const;   ///< closed rows whose argmax token (h_out_) is a listed token
     uint64_t gate_open_rows(int T, const int32_t* tokens) const;   ///< the rows of a solo window drawn without the bias (bit t)
     void redraw_open_rows(int T, int64_t pos0, uint64_t open, const strata::kernels::SamplerParams& sp);
     int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)

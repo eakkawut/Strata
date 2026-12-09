@@ -28,8 +28,13 @@ without the bias when one of the `--bias-gate` reply tokens before it is a liste
 penalty at its first character. A translation into Chinese pays it once, where the model is sure, and is then drawn
 from the model's own distribution.
 
-Only the reply opens the gate (its reasoning included). The prompt does not: a tool result in Chinese or an earlier
-turn leaves the next reply's first Han token under the bias.
+**The reasoning is not biased.** When the list names the template's reasoning markers (`make_bias_list.py` writes
+`think <open id> <end id>` when `<think>` and `</think>` are single tokens), every pick between them is drawn without
+the bias: the model reasons exactly as it does without the option, and the bias governs only the text a reader gets.
+The answer starts closed: listed tokens inside the reasoning do not open the gate for it.
+
+Only the answer opens the gate. The prompt does not: a tool result in Chinese or an earlier turn leaves the next
+answer's first Han token under the bias.
 
 ## What it does not change
 
@@ -37,9 +42,12 @@ turn leaves the next reply's first Han token under the bias.
   logits as before; only the listed ones are lower. A greedy reply (temperature 0) that never would have picked a
   listed token is the same reply, token for token.
 - **The prompt cache.** The bias is applied at the sampler; the prompt, its tokens and the cached state are the same.
+- **The reasoning** (see above), token for token.
 - **Speed.** The request line is unchanged (the list lives in the engine), a request uploads the same array it
   would for a `logit_bias` of its own, and the gate is a few host comparisons per window. Drafts are verified as
-  before; a draft that proposes a listed token outside the gate is usually rejected, which is the point.
+  before; a draft that proposes a listed token outside the gate is usually rejected, which is the point. A greedy
+  request (temperature 0, no penalties) stays on the path of a request without a bias: its picks are the window's own
+  argmax tokens, and a row goes through the sampler only when its argmax is a listed token where the gate is closed.
 
 ## Exactness
 
@@ -52,7 +60,7 @@ into random windows, and a batch window's rows against each slot's own window.
 
 Covered: the CUDA single-request path (`Verifier::run`) and the batch slots (`sample_rows`, `slot_row_draw`). Not
 covered: the Metal single-request window and the second verifier of a two-card pipeline (`--pipeline-windows`), where
-the bias applies to every pick as a plain `logit_bias` does.
+the bias applies to every pick as a plain `logit_bias` does. The greedy shortcut is CUDA only.
 
 ## Choosing the numbers
 

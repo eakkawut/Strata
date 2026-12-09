@@ -10,6 +10,10 @@ rare character is spelled with several tokens, and the first of them ends in the
 bytes E4..E9 only begin U+4000..U+9FFF, which is Han but for the 64 hexagram symbols at U+4DC0, so a token that ends
 with such a lead byte is the entry into a Han character.  Kana, hangul, CJK punctuation and fullwidth forms are not
 listed: only the ideographs.
+
+The list also names the template's reasoning markers when the vocabulary has them as single tokens (--think, default
+<think> </think>): a line `think <open id> <end id>`.  The engine then leaves the reasoning unbiased and applies the
+bias to the answer only.  --think "" "" writes no such line.
 """
 import argparse
 import hashlib
@@ -115,6 +119,8 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--tokenizer", type=Path, required=True, help='the folder the server config names as "tokenizer"')
     ap.add_argument("--script", choices=sorted(SCRIPTS), default="han")
+    ap.add_argument("--think", nargs=2, default=["<think>", "</think>"], metavar=("OPEN", "END"),
+                    help="the template's reasoning markers; the reasoning is left unbiased when both are single tokens")
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args(argv)
     tokens, types = load_tokens(a.tokenizer)
@@ -123,12 +129,18 @@ def main(argv=None) -> int:
         print("no token of this vocabulary writes the script", file=sys.stderr)
         return 1
     digest = hashlib.sha256((a.tokenizer / "vocab.json").read_bytes()).hexdigest()[:16]
+    marks = [tokens.index(m) if m and m in tokens else None for m in a.think]
+    think = f"think {marks[0]} {marks[1]}\n" if None not in marks and marks[0] != marks[1] and not set(marks) & set(ids) else ""
     text = (f"# strata standing bias list: script {a.script}, {len(ids)} of {len(tokens)} tokens\n"
-            f"# vocab.json sha256 {digest}; made by tools/make_bias_list.py\n" + "".join(f"{i}\n" for i in ids))
+            f"# vocab.json sha256 {digest}; made by tools/make_bias_list.py\n"
+            + (f"# the reasoning between {a.think[0]} and {a.think[1]} is not biased\n" + think if think else
+               "# no reasoning markers: the reasoning is biased like the answer\n")
+            + "".join(f"{i}\n" for i in ids))
     tmp = a.out.with_name(a.out.name + ".tmp")
     tmp.write_text(text, encoding="ascii")
     tmp.replace(a.out)
-    print(f"{a.out}: {len(ids)} of {len(tokens)} tokens write {a.script}")
+    print(f"{a.out}: {len(ids)} of {len(tokens)} tokens write {a.script}; " +
+          (f"reasoning markers {marks[0]} and {marks[1]}" if think else "no reasoning markers"))
     return 0
 
 

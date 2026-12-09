@@ -17200,6 +17200,7 @@ int main(int argc, char** argv) {
         // start: a server that silently ran without it would look like the bias had no effect.
         std::vector<float> standing_bias;       // n_vocab logit offsets: a request without its own logit_bias runs under these
         std::vector<uint8_t> standing_listed;   // the gate's membership bytes (they outlive the verifier's pointer: this scope is the server's)
+        strata::core::BiasGateMarks standing_marks;   // the template's reasoning markers, when the list names them: the reasoning is not biased
         if (!o.bias_file.empty()) {
             std::string text, why;
             if (std::FILE* bf = std::fopen(o.bias_file.c_str(), "rb")) {
@@ -17210,18 +17211,20 @@ int main(int argc, char** argv) {
             } else {
                 why = "it cannot be opened";
             }
-            if (why.empty()) (void) strata::core::parse_bias_list(text, (int) n_vocab, o.bias_value, standing_bias, standing_listed, why);
+            if (why.empty())
+                (void) strata::core::parse_bias_list(text, (int) n_vocab, o.bias_value, standing_bias, standing_listed, standing_marks, why);
             if (standing_bias.empty()) {
                 std::printf("ERR --bias-file %s: %s\n", o.bias_file.c_str(), why.c_str());
                 return 1;
             }
             size_t listed_n = 0;
             for (uint8_t l : standing_listed) listed_n += l;
-            ver.set_bias_gate(standing_listed.data(), o.bias_gate);
-            std::fprintf(stderr, "strata serve: standing bias: %zu of %lld tokens at %g%s, from %s; a request with its own logit_bias, "
-                         "or standing_bias=0, runs without it\n", listed_n, (long long) n_vocab, (double) o.bias_value,
-                         o.bias_gate > 0 ? (", off for " + std::to_string(o.bias_gate) + " tokens after a listed token of the reply").c_str()
-                                         : ", on every pick (no gate)",
+            ver.set_bias_gate(standing_listed.data(), o.bias_gate, standing_marks);
+            std::fprintf(stderr, "strata serve: standing bias: %zu of %lld tokens at %g%s; %s; from %s; a request with its own "
+                         "logit_bias, or standing_bias=0, runs without it\n", listed_n, (long long) n_vocab, (double) o.bias_value,
+                         o.bias_gate > 0 ? (", off for " + std::to_string(o.bias_gate) + " tokens after a listed token of the answer").c_str()
+                                         : ", on every pick of the answer (no gate)",
+                         standing_marks.on() ? "the reasoning is not biased" : "the list names no reasoning markers, so the reasoning is biased too",
                          o.bias_file.c_str());
         }
         // what the server's Monitor tab shows (servers before 0.1.8 skip unknown lines until READY)
@@ -17862,6 +17865,7 @@ int main(int argc, char** argv) {
             bool pad_ready = false;         ///< idle slot's sampler has been reset to plain greedy, with no bias
             bool pad_bias_free = false;     ///< verifier slot has no allocated logit bias; safe to reset on host
             bool gated = false;             ///< its request runs under the standing bias: every window gives the verifier its reach (core/bias_gate.hpp)
+            strata::core::BiasGateTrack gate_track;   ///< ... from this: whether the reply is inside its reasoning, and where its answer began
             bool co_pending = false;        ///< a co-read follower still waiting for its BGEN
             int64_t co_until_window = 0;    ///< bounded even when a follower is cancelled
             Clock::time_point co_until_time{};
@@ -18306,12 +18310,11 @@ int main(int argc, char** argv) {
         // is not in `ids` yet; the verifier steps through the window's own tokens).  A slot whose request does not run under
         // the standing bias keeps the "not gated" its set_slot_logit_bias left.
         auto slot_gate_reach = [&](int b) {
-            const BSlot& ps = bs[(size_t) b];
+            BSlot& ps = bs[(size_t) b];
             if (!ps.gated) return;
-            const int64_t n = (int64_t) ps.ids.size();
-            const int64_t from = std::min<int64_t>(n, std::max<int64_t>(ps.reply0, n - o.bias_gate));
-            ver.set_slot_bias_gate_reach(b, strata::core::bias_gate_reach(ps.ids.data() + from, n - from, standing_listed.data(),
-                                                                         (int64_t) n_vocab, o.bias_gate));
+            ver.set_slot_bias_gate_reach(b, strata::core::bias_gate_track_reach(ps.gate_track, ps.ids.data(), (int64_t) ps.ids.size(), ps.reply0,
+                                                                               standing_listed.data(), (int64_t) n_vocab, o.bias_gate,
+                                                                               standing_marks));
         };
         // Only call while no pipeline work is in flight: clearing a previous bias may synchronize the device.
         auto prepare_pad = [&](int b) -> bool {
@@ -23559,6 +23562,7 @@ int main(int argc, char** argv) {
             // where the reply starts for the standing bias's gate: only the reply opens it, never the prompt
             size_t gate_gen0 = consumed.size();
             if (req_pen_from >= 0) gate_gen0 = std::min<size_t>(gate_gen0, (size_t) req_pen_from);
+            strata::core::BiasGateTrack gate_track;   // ... and whether it is inside its reasoning, which is never biased
             const char* finish = "length";
             // GEN hold=N:ID: on until ID is emitted; meanwhile the request's cap is min(max_new, N)
             bool hold_on = req_hold_n > 0 && req_hold_id >= 0;
@@ -24802,11 +24806,10 @@ int main(int argc, char** argv) {
                     cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
                                cudaMemcpyHostToDevice);
                 }
-                if (req_gated) {   // the standing bias's gate: the reach of the reply consumed so far (the verifier steps through the window)
-                    const size_t gfrom = std::max(gate_gen0, consumed.size() > (size_t) o.bias_gate ? consumed.size() - (size_t) o.bias_gate : 0);
-                    ver.set_bias_gate_reach(strata::core::bias_gate_reach(consumed.data() + gfrom, (int64_t) (consumed.size() - gfrom),
-                                                                         standing_listed.data(), (int64_t) n_vocab, o.bias_gate));
-                }
+                if (req_gated)   // the standing bias's gate: the reach of the reply consumed so far (the verifier steps through the window)
+                    ver.set_bias_gate_reach(strata::core::bias_gate_track_reach(gate_track, consumed.data(), (int64_t) consumed.size(),
+                                                                               (int64_t) gate_gen0, standing_listed.data(), (int64_t) n_vocab,
+                                                                               o.bias_gate, standing_marks));
                 // the elastic K/V: the window's cells and the drafter's beyond them
                 if (kvg.on && p + T + 64 > kvg.cells &&
                     !kvg_ensure(p + T + 64, adapt_quiesce)) {

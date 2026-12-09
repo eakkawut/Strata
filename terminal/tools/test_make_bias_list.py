@@ -53,7 +53,18 @@ class ListFile(unittest.TestCase):
             self.assertEqual(M.main(["--tokenizer", str(folder), "--script", "han", "--out", str(out)]), 0)
             lines = out.read_text(encoding="ascii").splitlines()
             self.assertTrue(lines[0].startswith("# strata standing bias list: script han, 4 of 10 tokens"))
-            self.assertEqual([int(x) for x in lines if not x.startswith("#")], [2, 4, 5, 9])
+            self.assertEqual([int(x) for x in lines if x[:1].isdigit()], [2, 4, 5, 9])
+            self.assertFalse([x for x in lines if x.startswith("think ")])          # this vocabulary has no reasoning markers
+            self.assertIn("# no reasoning markers: the reasoning is biased like the answer", lines)
+            # the template's markers as single tokens: the list names them
+            self.assertEqual(M.main(["--tokenizer", str(folder), "--out", str(out), "--think", "<|im_start|>", alphabet(b"a")]), 0)
+            lines = out.read_text(encoding="ascii").splitlines()
+            self.assertIn("think 8 0", lines)
+            self.assertEqual([int(x) for x in lines if x[:1].isdigit()], [2, 4, 5, 9])
+            # a marker that is not one token, the same token twice, a listed token, or none asked for: no line
+            for think in (["<think>", "</think>"], ["a", "a"], ["a", alphabet("拉".encode())], ["", ""]):
+                self.assertEqual(M.main(["--tokenizer", str(folder), "--out", str(out), "--think", *think]), 0)
+                self.assertFalse([x for x in out.read_text(encoding="ascii").splitlines() if x.startswith("think ")], think)
             self.assertEqual(sorted(p.name for p in folder.iterdir()), ["han.bias", "token_type.json", "vocab.json"])
 
     def test_a_vocabulary_without_the_script_writes_nothing(self):
