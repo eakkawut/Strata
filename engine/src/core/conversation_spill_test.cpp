@@ -257,7 +257,7 @@ int main() {
         auto has = [](ConversationSpill& s, std::vector<int32_t> ids) {
             const size_t n = ids.size();
             ids.push_back(0);
-            return s.best(ids, {}, true).tokens == n;
+            return s.best(ids, {}, true).tokens == (int64_t) n;
         };
         std::error_code ec2;
         std::string e;
