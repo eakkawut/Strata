@@ -24,6 +24,7 @@
 #include <array>
 #include <cstdio>
 
+#include "strata/core/bias_gate.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/flag_order.hpp"
 #include "strata/core/layer.hpp"
@@ -181,7 +182,24 @@ public:
         if (next_) next_->set_sampling(sp);
     }
     // One request's fixed vocabulary bias. Empty clears it; copied only when changed, on the final stage's device.
+    // It also closes the request's gate (set_bias_gate_reach): a bias applies to every pick until a reach is given.
     bool set_logit_bias(const std::vector<float>& bias, std::string& err);
+    /// THE GATED BIAS (core/bias_gate.hpp; the server's standing bias, --bias-file).  `listed` marks the tokens the
+    /// bias pushes down (n_vocab bytes that outlive the verifier), `window` how many reply tokens a listed token keeps
+    /// the gate open for.  A pick that follows a listed token within the window is drawn WITHOUT the bias.  Null or 0
+    /// switches gating off for every request.
+    void set_bias_gate(const uint8_t* listed, int window) {
+        gate_listed_ = window > 0 ? listed : nullptr;
+        gate_window_ = gate_listed_ != nullptr ? window : 0;
+        if (next_) next_->set_bias_gate(listed, window);
+    }
+    /// The solo request's reach before the next window (`bias_gate_reach` of the reply the state has consumed, the
+    /// fed-back head not included); below 0 = this request's bias is not gated.  Set before every window of a
+    /// request that runs under the standing bias; set_logit_bias resets it to "not gated".
+    void set_bias_gate_reach(int64_t reach) {
+        gate_reach_ = reach;
+        if (next_) next_->set_bias_gate_reach(reach);
+    }
 
     /// The penalty histories for `sampling_.penalty_last_n`: ONE ROW PER WINDOW ROW, T rows of `history_len`
     /// int32 slots at that stride (`strata::kernels::penalty_rows` builds them), most recent token LAST, unused
@@ -382,7 +400,13 @@ public:
         if (next_) next_->set_slot_sampling(slot, sp);
     }
     /// A slot's logit bias (n_vocab floats; empty = none), added before the penalties and filters of its row, as a solo request's.  Reaches the last stage.
+    /// It also closes the slot's gate: the bias applies to every pick until set_slot_bias_gate_reach gives a reach.
     bool set_slot_logit_bias(int slot, const std::vector<float>& bias, std::string& err);
+    /// A slot's reach before the next batch window that holds it (set_bias_gate_reach, per slot); below 0 = not gated.
+    void set_slot_bias_gate_reach(int slot, int64_t reach) {
+        if (slot >= 0 && slot < (int) slot_gate_reach_.size()) slot_gate_reach_[(size_t) slot] = reach;
+        if (next_) next_->set_slot_bias_gate_reach(slot, reach);
+    }
     /// The slot's reply tail for its penalty window: the `n` tokens its session consumed since the reply began (the last penalty_last_n are used), the
     /// fed-back head not included.  Set before every batch window that holds the slot while it has a penalty; reaches the last stage.
     void set_slot_history(int slot, const int32_t* tail, int64_t n) {
@@ -585,6 +609,8 @@ private:
     std::vector<strata::kernels::SamplerParams> slot_sp_;
     std::vector<float*> slot_bias_dev_;                  ///< per slot: its logit bias on the device (null = none)
     std::vector<std::vector<int32_t>> slot_tail_;        ///< per slot: its reply tail for the penalty window (set_slot_history)
+    std::vector<int64_t> slot_gate_reach_;               ///< per slot: its bias-gate reach before the current batch window (< 0 = not gated)
+    bool slot_row_gate_open(int t) const;                ///< row t of the last batch window is drawn without its slot's bias (the gate is open there)
     int32_t* slot_hist_d_ = nullptr;                     ///< the penalty-history rows of the current batch window (device)
     size_t slot_hist_cap_ = 0;
     bool sample_rows(int S, std::string& err);
@@ -670,6 +696,11 @@ private:
 #endif
     std::vector<float> logit_bias_host_;
     float* logit_bias_device_ = nullptr;
+    const uint8_t* gate_listed_ = nullptr;   ///< set_bias_gate: the tokens the standing bias pushes down (null = no gating)
+    int gate_window_ = 0;
+    int64_t gate_reach_ = -1;                ///< set_bias_gate_reach: the solo request's reach before the next window (< 0 = not gated)
+    uint64_t gate_open_rows(int T, const int32_t* tokens) const;   ///< the rows of a solo window drawn without the bias (bit t)
+    void redraw_open_rows(int T, int64_t pos0, uint64_t open, const strata::kernels::SamplerParams& sp);
     int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)
     unsigned long long* rr_stats_ = nullptr;   ///< STRATA_ROUTE_RESIDENT's counters on device_ (#1578); null: none
     std::atomic<bool> released_{false};  ///< #267: release_gpu_waits ran (maybe on the watchdog thread): no more windows

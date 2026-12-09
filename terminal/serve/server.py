@@ -1696,6 +1696,10 @@ class StrataEngine:
             if ids:
                 # only these ids are printed; the engine's comma-separated list, renormalised below
                 keys += " allowed=" + ",".join(str(i) for i in ids)
+        # the server's standing bias (--bias-file, docs/STANDING_BIAS.md): "standing_bias": false runs this one request
+        # without it.  Nothing is sent otherwise, so an engine started without the option sees the line it always saw.
+        if sampling.get("standing_bias") is False:
+            keys += " standing_bias=0"
         return keys + StrataEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
 
     @staticmethod

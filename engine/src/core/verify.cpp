@@ -1040,7 +1040,33 @@ bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) 
     }
     logit_bias_host_ = bias;
     sampling_.logit_bias = bias.empty() ? nullptr : logit_bias_device_;
+    gate_reach_ = -1;   // a bias applies to every pick until the request's reach says otherwise (set_bias_gate_reach)
     return true;
+}
+
+// The rows of a solo window that the gate opens (core/bias_gate.hpp): 0 when the request's bias is not gated.
+uint64_t Verifier::gate_open_rows(int T, const int32_t* tokens) const {
+    if (gate_listed_ == nullptr || gate_reach_ < 0 || sampling_.logit_bias == nullptr || tokens == nullptr) return 0;
+    return strata::core::bias_gate_rows(gate_reach_, tokens, T, gate_listed_, n_vocab_, gate_window_);
+}
+
+// A solo window whose rows are partly open: the window was drawn with the bias, and each run of open rows is drawn
+// again without it.  A row's draw is its own - Philox(seed, pos0 + t), its own history row - so the second draw of
+// rows [a, b) is exactly what a window made of those rows alone would draw (the batch path draws every row this way).
+// The exact-match rule judges those rows, also under STRATA_SPEC_PROB.
+void Verifier::redraw_open_rows(int T, int64_t pos0, uint64_t open, const strata::kernels::SamplerParams& sp) {
+    for (int a = 0; a < T && a < 64;) {
+        if (((open >> a) & 1) == 0) { ++a; continue; }
+        int b = a;
+        while (b < T && b < 64 && ((open >> b) & 1) != 0) ++b;
+        strata::kernels::SamplerParams s2 = sp;
+        s2.logit_bias = nullptr;
+        s2.counter = (uint64_t) (pos0 + a);
+        strata::kernels::sample_tokens(head_logits_ + (size_t) a * (size_t) n_vocab_, b - a, (int) n_vocab_,
+                                       hist_d_ != nullptr ? hist_d_ + (size_t) a * (size_t) hist_len_ : nullptr, hist_len_, s2,
+                                       m_out_ + a, cs_);
+        a = b;
+    }
 }
 
 bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
@@ -5351,6 +5377,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         ensure_head_logits(T);
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) pos0;
+        // the gated bias: rows that follow a listed token of the reply are drawn without it (core/bias_gate.hpp)
+        const uint64_t gate_all = T >= 64 ? ~UINT64_C(0) : (UINT64_C(1) << T) - 1;
+        const uint64_t gate_open = measure ? 0 : gate_open_rows(T, tokens) & gate_all;
+        if (gate_open == gate_all) sp.logit_bias = nullptr;   // the whole window is open: it is a window without a bias
         // STRATA_SPEC_PROB: the drafter's q lists for this window, judged by rejection sampling (spec_prob.hpp)
         bool judged = false;
         if (sampled && (measure || (spec_q_ != nullptr && spec_nq_ > 0 && T > 1)) && T <= kVerifyMaxT) {
@@ -5383,6 +5413,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
         if (judged) ++spec_windows;
         else sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
+        if (gate_open != 0 && gate_open != gate_all) redraw_open_rows(T, pos0, gate_open, sp);
         if (cudaStreamSynchronize(cs_) != cudaSuccess) {   // m_out_ is the mapped h_out_: synced, it is readable
             err = "verify: the head sampling failed";
             return false;
@@ -6017,6 +6048,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     slot_sp_.assign(slots.size(), sampling_);
     slot_bias_dev_.assign(slots.size(), nullptr);
     slot_tail_.assign(slots.size(), {});
+    slot_gate_reach_.assign(slots.size(), -1);
     if (metal_ == nullptr || !strata::metal_engine::window_init_slots(metal_, slots, err)) {
         if (err.empty()) err = "verify: the Metal window is not up";
         return false;
@@ -6061,6 +6093,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     slot_sp_.assign(slots.size(), sampling_);   // greedy until set_slot_sampling
     slot_bias_dev_.assign(slots.size(), nullptr);
     slot_tail_.assign(slots.size(), {});
+    slot_gate_reach_.assign(slots.size(), -1);
     std::fprintf(stderr, "strata verify: batch windows of up to %lld sequences (layers [%lld, %lld))%s\n", (long long) S,
                  (long long) lb_, (long long) le_, g_batch_self_commit ? ", one-row windows keep their rows" : "");
     if (g_batch_attn_rows || g_batch_gdn_groups) {   // #2234: which are on, and when attention cannot use its own
@@ -7059,6 +7092,7 @@ bool Verifier::set_slot_logit_bias(int slot, const std::vector<float>& bias, std
     if (le_ >= 0 && le_ < g_->n_layers) return true;
     if (slot < 0 || slot >= (int) slot_bias_dev_.size()) return true;
     const OnDevice on_device(device_);
+    if (slot < (int) slot_gate_reach_.size()) slot_gate_reach_[(size_t) slot] = -1;   // not gated until set_slot_bias_gate_reach
     if (bias.empty()) {
         if (slot_bias_dev_[(size_t) slot]) cudaFree(slot_bias_dev_[(size_t) slot]);
         slot_bias_dev_[(size_t) slot] = nullptr;
@@ -7080,10 +7114,20 @@ bool Verifier::set_slot_logit_bias(int slot, const std::vector<float>& bias, std
 // One batch row's draw inputs: 0 = the row keeps the window's argmax token (a plain greedy slot), 1 = draw it with `sp` (+ `hist` / `hlen`), -1 = error.
 // Row t of the last window feeds last_tokens_[t] into slot last_rows_[t]; the penalty-history row is the slot's reply tail plus its tokens in this window up to t
 // (slot_penalty_rows), staged on the device like a solo window's.
+// Row t of the last batch window under the gated bias (core/bias_gate.hpp): true when its slot's reply is already
+// writing listed tokens there, so the row is drawn without the slot's bias.
+bool Verifier::slot_row_gate_open(int t) const {
+    const int slot = last_rows_[t];
+    if (gate_listed_ == nullptr || slot < 0 || slot >= (int) slot_gate_reach_.size() || slot_gate_reach_[(size_t) slot] < 0) return false;
+    return strata::core::bias_gate_slot_row_open(slot_gate_reach_[(size_t) slot], last_rows_, last_tokens_, t, gate_listed_, n_vocab_,
+                                                 gate_window_);
+}
+
 int Verifier::slot_row_draw(int S, int t, strata::kernels::SamplerParams& sp, const int32_t*& hist, int& hlen, std::vector<int32_t>& hrows,
                             std::string& err) {
     constexpr int kSlotHistMax = 4096;   // serve's kPenaltyWindowCap
     sp = slot_sp_[(size_t) last_rows_[t]];
+    if (sp.logit_bias != nullptr && slot_row_gate_open(t)) sp.logit_bias = nullptr;
     const bool pen = sp.penalty_last_n > 0 && (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
     const bool bias = sp.logit_bias != nullptr;
     hist = nullptr;
@@ -7130,6 +7174,7 @@ bool Verifier::sample_rows(int S, std::string& err) {
     int max_hlen = 0;
     for (int t = 0; t < S; ++t) {
         auto sp = slot_sp_[(size_t) last_rows_[t]];
+        if (sp.logit_bias != nullptr && slot_row_gate_open(t)) sp.logit_bias = nullptr;   // the gated bias: an open row is a row without it
         const bool pen = sp.penalty_last_n > 0 && (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
         if ((sp.greedy || sp.temperature <= 0.0f) && !pen && !sp.logit_bias) continue;
         sp.counter = (uint64_t) last_pos_b_[t];
