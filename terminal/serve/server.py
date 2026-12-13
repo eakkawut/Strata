@@ -5976,12 +5976,23 @@ class Service:
         tail = "" if off else EFFORT_TURN.format(EFFORT_TEXT.get(effort, EFFORT_TEXT["medium"]))
         return history + tail + full[len(mine):]
 
+    def qwen4_segments(self) -> bool:
+        """Qwen4-35B-A3B prompts are its encoder's segments, each tokenized on its own (ChatTemplate.render_segments),
+        unless STRATA_QWEN4_SEGMENTS=0 (the Jinja text read in one piece, as before)."""
+        return (getattr(self, "family", None) == "qwen4" and getattr(getattr(self, "template", None), "_is_qwen4", False)
+                and os.environ.get("STRATA_QWEN4_SEGMENTS", "1") != "0")
+
     def encode_prompt(self, messages, tools, kwargs, store: bool = True) -> list[int]:
         """The request's prompt: the template rendered and tokenized.  #537: a <think> / </think> written inside a
         message's text is encoded as the text it is, not as the model's reasoning markers (the template's own are).
         A control token's text (<|im_start|>, <|im_end|>, <|endoftext|>, ...) inside a message is text as well: only
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
+        if self.qwen4_segments():                  # Qwen4: the model's own encoder, each segment tokenized on its own (as trained)
+            prompt, plain, cuts = self.template.render_segments(messages, tools, **qwen4_dialect.template_kwargs(kwargs))
+            if self.prompts is not None:
+                return self.prompts.encode(prompt, plain, store, cuts=cuts)
+            return self.tok.encode(prompt, parse_special=True, plain=plain, cuts=cuts)
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
         prompt = self.render_prompt(marked, marked_tools, kwargs)
         plain = ()
@@ -6310,6 +6321,15 @@ class Service:
 
         def head_ids(msgs):
             """The ids the rendered `msgs` start with (a message's trailing marker cut at PREFIX_END when it is there)."""
+            if self.qwen4_segments():                         # as encode_prompt reads a Qwen4 prompt: segment by segment
+                kw = {**qwen4_dialect.template_kwargs(kwargs), "add_generation_prompt": False}
+                text, plain, cuts = self.template.render_segments(msgs, tools, **kw)
+                cut = text.find(self.PREFIX_END)
+                if cut >= 0:
+                    text = text[:cut]
+                    plain = [(a, min(b, cut)) for a, b in plain if a < cut]
+                    cuts = [c for c in cuts if c < cut]
+                return self.tok.encode(text, parse_special=True, plain=plain, cuts=cuts)
             marked, marked_tools, changed = mark_think_literals(msgs, tools, self.literals)
             effort = kwargs.get("reasoning_effort")
             off = not thinking_enabled(kwargs)                # render_prompt's rule for #458's effort_end

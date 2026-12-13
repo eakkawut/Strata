@@ -436,7 +436,7 @@ class Tokenizer:
             out.extend(got)
         return out
 
-    def _encode_matching(self, text: str, pat, plain=(), marks: list | None = None) -> list[int]:
+    def _encode_matching(self, text: str, pat, plain=(), marks: list | None = None, cuts=()) -> list[int]:
         """Encode `text`, emitting any literal `pat` matches as single tokens and BPE-ing the rest.
 
         The split happens on the RAW text, before the byte mapping, because a special token's string is a
@@ -444,12 +444,38 @@ class Tokenizer:
         normally - which is why a near-miss like `<|im_star` still costs ordinary tokens.  A match that starts
         inside one of the `plain` (start, end) spans is left to the text around it (#537).
 
-        `marks`, when given, receives (end of the match in `text`, ids so far) for every match: the points where
-        the encoding of a longer text with the same beginning can resume (PromptEncoder).
+        `cuts`: offsets where tokenizing starts afresh, as a model whose own encoder tokenizes its prompt segment by
+        segment does (Qwen4-35B-A3B: serve/qwen4_encoding.py; a tool result's last newline and the template's newline
+        after it are two tokens there, one `\n\n` when the joined text is read in one piece).  No token spans a cut, a
+        literal across one is not a match, and every cut is a resume point.
+
+        `marks`, when given, receives (end of the match in `text`, ids so far) for every match and every cut: the
+        points where the encoding of a longer text with the same beginning can resume (PromptEncoder).
         """
-        if pat is None:
+        if cuts:
+            cuts = sorted(c for c in set(cuts) if 0 < c < len(text))
+        if pat is None and not cuts:
             return self._encode_plain(text)
         out: list[int] = []
+        nxt = 0                                         # cuts[nxt] is the first cut not yet reached
+
+        def stretch(a: int, b: int) -> None:
+            """BPE over text[a:b], afresh at every cut inside it; a cut at b is marked too (a resume point)."""
+            nonlocal nxt
+            while nxt < len(cuts) and cuts[nxt] <= b:
+                c = cuts[nxt]
+                nxt += 1
+                if c > a:
+                    out.extend(self._encode_plain(text[a:c]))
+                    a = c
+                if marks is not None and (not marks or marks[-1][0] != c):
+                    marks.append((c, len(out)))
+            if b > a:
+                out.extend(self._encode_plain(text[a:b]))
+
+        if pat is None:
+            stretch(0, len(text))
+            return out
         pos = 0
         # Matches arrive in text order. For reusable span sequences, consume each
         # span once instead of scanning the entire list for every literal match.
@@ -470,30 +496,37 @@ class Tokenizer:
                     continue
             elif plain and any(a <= start < b for a, b in plain):
                 continue
-            if start > pos:
-                out.extend(self._encode_plain(text[pos:start]))
+            if cuts:
+                k = bisect.bisect_right(cuts, start)
+                if k < len(cuts) and cuts[k] < m.end():     # a literal across a cut is two segments' text, not a token
+                    continue
+            if start > pos or cuts:
+                stretch(pos, start)
             out.append(self.special_tokens[m.group(0)])
             pos = m.end()
             if marks is not None:
                 marks.append((pos, len(out)))
-        if pos < len(text):
-            out.extend(self._encode_plain(text[pos:]))
+        if pos < len(text) or cuts:
+            stretch(pos, len(text))
         return out
 
-    def encode(self, text: str, parse_special: bool = False, plain=()) -> list[int]:
+    def encode(self, text: str, parse_special: bool = False, plain=(), cuts=()) -> list[int]:
         """Tokenize `text`.
 
         `parse_special` controls only the type-3 CONTROL literals such as `<|im_end|>`; the type-4
         USER_DEFINED ones such as `<think>` are matched either way.  See the note in `__init__`.
         `plain`: (start, end) spans of `text` that are ordinary text even where they spell a literal - a
         `</think>` quoted in a message (#537) - and are tokenized with the text around them.
+        `cuts`: offsets where tokenizing starts afresh (a model's encoder that reads its prompt segment by segment).
         """
-        return self._encode_matching(text, self._special_re if parse_special else self._always_re, plain)
+        kw = {"cuts": cuts} if cuts else {}             # (an override of _encode_matching without cuts still serves the rest)
+        return self._encode_matching(text, self._special_re if parse_special else self._always_re, plain, **kw)
 
-    def encode_marked(self, text: str, parse_special: bool = False, plain=()) -> tuple[list[int], list[tuple[int, int]]]:
-        """encode() and its resume points: (end offset in `text`, ids so far) after every special-token match."""
+    def encode_marked(self, text: str, parse_special: bool = False, plain=(), cuts=()) -> tuple[list[int], list[tuple[int, int]]]:
+        """encode() and its resume points: (end offset in `text`, ids so far) after every special-token match and every cut."""
         marks: list[tuple[int, int]] = []
-        return self._encode_matching(text, self._special_re if parse_special else self._always_re, plain, marks), marks
+        kw = {"cuts": cuts} if cuts else {}
+        return self._encode_matching(text, self._special_re if parse_special else self._always_re, plain, marks, **kw), marks
 
     def token_bytes(self, i: int) -> bytes:
         """The raw bytes of one token (a multi-byte character can be split across tokens)."""
@@ -555,6 +588,18 @@ def plain_agree_until(a, b, limit: int) -> int:
     return limit
 
 
+def cuts_agree_until(a, b, limit: int) -> int:
+    """The first position below `limit` where two sorted lists of cuts differ (a cut in one and not in the other), or
+    `limit`."""
+    ca, cb = [c for c in a if c < limit], [c for c in b if c < limit]
+    for x, y in zip(ca, cb):
+        if x != y:
+            return min(x, y)
+    if len(ca) != len(cb):
+        return (ca if len(ca) > len(cb) else cb)[min(len(ca), len(cb))]
+    return limit
+
+
 class PromptEncoder:
     """`tok.encode(text, parse_special=True, plain=...)` for chat prompts, reusing the ids of an earlier prompt.
 
@@ -573,6 +618,10 @@ class PromptEncoder:
     encode(new[c:]).  The margin matters only for a vocabulary where a literal overlaps another's end; it costs
     re-encoding one short stretch.
 
+    CUTS.  A prompt tokenized segment by segment (`cuts`, Qwen4's encoder) starts afresh at every cut, so a cut is a
+    resume point like a match's end, and the decisions before c are the same for both texts when their cuts below the
+    shared length agree too (a literal across a cut is not a match).
+
     A few recent prompts are kept (one per conversation: a prompt replaces the one it continues, that is, one whose
     text it reuses for more than half; a prompt that shares only the template's head with every entry is a new
     entry), so a second client does not evict the first.  `encode(..., store=False)` reads the kept prompts without
@@ -582,30 +631,34 @@ class PromptEncoder:
 
     def __init__(self, tok, keep: int = 4):
         self.tok, self.keep = tok, keep
-        # (text, plain spans, ids, mark ends, mark counts)
-        self.entries: list[tuple[str, tuple, list[int], list[int], list[int]]] = []
+        # (text, plain spans, ids, mark ends, mark counts, cuts)
+        self.entries: list[tuple[str, tuple, list[int], list[int], list[int], tuple]] = []
         self.lock = threading.Lock()
         self.last_reused = 0                            # characters taken from an earlier prompt (for tests)
 
-    def encode(self, text: str, plain=(), store: bool = True) -> list[int]:
+    def encode(self, text: str, plain=(), store: bool = True, cuts=()) -> list[int]:
         plain = tuple(sorted(plain))
+        cuts = tuple(sorted(set(cuts)))
+        kw = {"cuts": cuts} if cuts else {}             # (a tokenizer without cuts is never handed any)
         with self.lock:
             entries = self.entries                      # replaced, never changed in place
         margin = self.tok.max_special_len - 1
         src, cut_k = None, -1
         for e in entries:
             same = plain_agree_until(e[1], plain, common_prefix_len(e[0], text))
+            same = cuts_agree_until(e[5], cuts, same)
             k = bisect.bisect_right(e[3], same - margin) - 1   # the last boundary c with c <= same - margin
             if k >= 0 and (src is None or e[3][k] > src[3][cut_k]):
                 src, cut_k = e, k
         if src is None:
-            ids, marks = self.tok.encode_marked(text, parse_special=True, plain=plain)
+            ids, marks = self.tok.encode_marked(text, parse_special=True, plain=plain, **kw)
             ends, counts = [m[0] for m in marks], [m[1] for m in marks]
             self.last_reused = 0
         else:
             c, n = src[3][cut_k], src[4][cut_k]
             rest = tuple((max(x - c, 0), y - c) for x, y in plain if y > c)
-            tail, marks = self.tok.encode_marked(text[c:], parse_special=True, plain=rest)
+            rest_cuts = {"cuts": tuple(x - c for x in cuts if x > c)} if cuts else {}
+            tail, marks = self.tok.encode_marked(text[c:], parse_special=True, plain=rest, **rest_cuts)
             ids = src[2][:n] + tail
             ends = src[3][:cut_k + 1] + [c + m[0] for m in marks]
             counts = src[4][:cut_k + 1] + [n + m[1] for m in marks]
@@ -616,7 +669,7 @@ class PromptEncoder:
         # prompts one conversation: only the entry whose text is mostly reused is replaced
         old = src if src is not None and 2 * src[3][cut_k] > len(src[0]) else None
         with self.lock:
-            self.entries = [(text, plain, ids, ends, counts)] + [e for e in self.entries if e is not old][:self.keep - 1]
+            self.entries = [(text, plain, ids, ends, counts, cuts)] + [e for e in self.entries if e is not old][:self.keep - 1]
         return list(ids)
 
     def forget(self, ids: list[int]) -> None:

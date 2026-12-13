@@ -448,3 +448,24 @@ The Compact, Balanced and Ultra builds (strata-q4-lite, HIP, engine 0.1.76 or ne
 EXACT gives the same greedy answers and golden top-1 / KL inside the band as the engine without it. Measured on the Strix Halo against the released 0.1.75.1 engine (Compact, Balanced, Ultra, 3 interleaved pairs): decode +15 to +16 %, MTP (`--spec 2`) +19 to +21 %, prompt +9 to +11 %, answers and logits byte-identical, 11 GB less RAM at the start. `--spec 4` to `8` is new with the switch and its MTP output is not guaranteed identical to plain decode. The FAST form (lossy parts: prompt x2) stays an opt-in: `STRATA_HALO_Q4=1` without `STRATA_HALO_Q4_EXACT`.
 
 Turning it off: put `STRATA_HALO_Q4=0` (Strix Halo) or `STRATA_RDNA23=0` (RX 7900) in the run config's `env` section or in the environment of the Control. A value of your own for either name of a pair, whatever it is, is kept and the Control adds nothing to that pair. The GGUF builds (Unsloth UD, GSQ-RCO) get no default.
+
+## 16. The prompt tokenized as the model was trained (segment by segment)
+
+Qwen's own encoder (`encoding_qwen4.py` in the model repository, kept unchanged as `terminal/serve/qwen4_encoding.py`)
+splits a conversation into segments: the protocol's (role lines, `<think>`, `</think>`, `<tool_call>`, `<|im_end|>`, the
+effort instruction) whose control tokens are tokens, and the messages' own text, where a control token's text is text.
+Training tokenized each segment on its own.  The Jinja template (the repository's `tokenizer-compat` one) renders the same
+text, but read in one piece the ids differ where a segment ends in a newline or a space - a tool result's last newline
+and the template's own newline after it become one `\n\n` - and wherever a message spells a control token.  The
+repository's README says so too: re-tokenizing a rendered string does not reproduce the encoder's ids.
+
+For the family `qwen4` the server now renders with the encoder (`ChatTemplate.render_segments`: the joined text, the data
+segments' character spans, the cuts between segments) and tokenizes with `Tokenizer.encode(..., plain=spans, cuts=cuts)`:
+no token spans a cut, a literal across one is not a match, and every cut is a resume point of `PromptEncoder` (which keeps
+each prompt's cuts and resumes only below the first cut two prompts disagree on).  The pinned-prefix path (`head_ids`)
+reads a head the same way.  Checked against Qwen's reference (tiktoken over the repository's `tiktoken.model`, each
+segment with its own `allow_special`): equal ids on the 15 cases of `tests/data/qwen4/golden.json` (the old path differed on
+the literal-tags case) and on agent conversations with tool results ending in newlines, Thai and an image; the prompt
+cache gives the ids of a fresh encode on every turn.  `STRATA_QWEN4_SEGMENTS=0` reads the Jinja text in one piece as
+before.  Qwen3.8-Flash-Next ships only the Jinja template and a `tokenizer.json`: its text read in one piece is its
+official tokenization (Strata's ids equal the HF `tokenizers` ids), so nothing changes there.

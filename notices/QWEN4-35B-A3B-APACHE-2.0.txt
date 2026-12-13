@@ -12,6 +12,9 @@ as test data in `terminal/tests/data/qwen4/`:
   LICENSE-Apache-2.0.txt     the repository's LICENSE, unchanged
   golden.json                strings and token ids produced by encoding_qwen4.py for the cases of tools/qwen4_tok_intake.py
 
+The server runs one of them: `terminal/serve/qwen4_encoding.py` is the same encoding_qwen4.py, unchanged (revision c93e56b88723044caa5fb44d752795e41f7a0cc8
+of the repository has the same file, SHA-256 65b904c1...), so that a Qwen4 prompt is tokenized segment by segment as the model was trained.
+
 Copyright belongs to the Qwen team, Alibaba Cloud. The files are unchanged copies under the Apache License, Version 2.0 (full text:
 terminal/tests/data/qwen4/LICENSE-Apache-2.0.txt, http://www.apache.org/licenses/LICENSE-2.0). golden.json is derived output of encoding_qwen4.py.
 

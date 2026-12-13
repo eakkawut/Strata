@@ -1186,16 +1186,20 @@ class ByteTokenizer:
     def control_tokens(self):
         return [s for s in self.SPECIALS if s not in self.ALWAYS]
 
-    def encode(self, text, parse_special=False, plain=()):
-        return self.encode_marked(text, parse_special, plain)[0]
+    def encode(self, text, parse_special=False, plain=(), cuts=()):
+        return self.encode_marked(text, parse_special, plain, cuts)[0]
 
-    def encode_marked(self, text, parse_special=False, plain=()):
-        """encode() and its resume points (after each special), as strata_tokenizer's for PromptEncoder."""
+    def encode_marked(self, text, parse_special=False, plain=(), cuts=()):
+        """encode() and its resume points (after each special and at each cut), as strata_tokenizer's for PromptEncoder.
+        Bytes never merge, so a cut changes no id; a special across a cut is text, as there."""
         out, marks, i = [], [], 0
+        cuts = sorted(c for c in set(cuts) if 0 < c < len(text))
         while i < len(text):
+            if i in cuts and (not marks or marks[-1][0] != i):
+                marks.append((i, len(out)))
             for k, s in enumerate(self.SPECIALS):
                 if (parse_special or s in self.ALWAYS) and text.startswith(s, i) and not any(
-                        a <= i < b for a, b in plain):
+                        a <= i < b for a, b in plain) and not any(i < c < i + len(s) for c in cuts):
                     out.append(256 + k)
                     i += len(s)
                     marks.append((i, len(out)))

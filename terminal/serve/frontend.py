@@ -72,14 +72,56 @@ class ChatTemplate:
         self.template = env.from_string(self.source)
         self.caps = self._detect_caps()
 
+    @staticmethod
+    def _without_empty_turns(messages: list[dict]) -> list[dict]:
+        """Do not use completed empty assistant turns as examples for the next reply. Keep the final message.
+        (#843.  STRATA_KEEP_EMPTY_TURNS=1 renders them as before.)"""
+        return [m for i, m in enumerate(messages)
+                if i == len(messages) - 1 or os.environ.get("STRATA_KEEP_EMPTY_TURNS") == "1" or not (isinstance(m, dict) and m.get("role") == "assistant"
+                                                  and not _text_of(m.get("content")).strip()
+                                                  and not _has_image(m.get("content")) and not m.get("tool_calls"))]
+
+    def render_segments(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
+                        enable_thinking=None, reasoning_effort=None, preserve_thinking=True, **_) -> tuple[str, list, list]:
+        """Qwen4-35B-A3B's prompt from the model's own encoder (serve/qwen4_encoding.py, Qwen's encoding_qwen4.py unchanged):
+        (prompt, plain, cuts).  The model was trained on each segment tokenized on its own - control tokens only in the
+        protocol's segments, the messages' text as text - so `plain` holds the character spans of the data segments (a
+        control token's text there is text) and `cuts` the offsets between segments, where tokenizing starts afresh
+        (strata_tokenizer.Tokenizer.encode(cuts=)).  Its joined text is what the Jinja template (the model's
+        tokenizer-compat one) renders; tokenizing that text in one piece gives other ids where a segment ends in a
+        newline or space (a tool result's last newline and the template's own newline after it become one `\n\n`).
+        Keyword arguments are the template's (`qwen4_dialect.template_kwargs` makes a request's safe); the encoder's
+        refusal is a TemplateRequestError (a 400), as the template's raise_exception is."""
+        from serve.qwen4_encoding import Qwen4ChatEncoder
+        msgs = []
+        for m in self._without_empty_turns(messages):
+            content = m.get("content") if isinstance(m, dict) else None
+            if (isinstance(m, dict) and m.get("role") == "assistant" and isinstance(content, str) and not m.get("reasoning_content")
+                    and content.lstrip().startswith("<think>") and "</think>" in content):
+                # a client that sends the reasoning inline: the encoder's reasoning field, where the model reads it
+                head, _, rest = content.lstrip()[len("<think>"):].partition("</think>")
+                m = {**m, "reasoning_content": head, "content": rest}
+            msgs.append(m)
+        try:
+            segments = Qwen4ChatEncoder(None).encode(msgs, tools, add_generation_prompt=add_generation_prompt,
+                                                     enable_thinking=enable_thinking, reasoning_effort=reasoning_effort,
+                                                     preserve_thinking=preserve_thinking)
+        except (ValueError, TypeError, KeyError, AttributeError) as e:
+            raise TemplateRequestError(str(e)) from None
+        texts, plain, cuts, at = [], [], [], 0
+        for seg in segments:
+            if not seg.text:
+                continue
+            if not seg.allow_special:
+                plain.append((at, at + len(seg.text)))
+            texts.append(seg.text)
+            at += len(seg.text)
+            cuts.append(at)
+        return "".join(texts), plain, cuts[:-1]
+
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
                **kwargs) -> str:
-        # Do not use completed empty assistant turns as examples for the next reply. Keep the final message.
-        # (#843.  STRATA_KEEP_EMPTY_TURNS=1 renders them as before.)
-        messages = [m for i, m in enumerate(messages)
-                    if i == len(messages) - 1 or os.environ.get("STRATA_KEEP_EMPTY_TURNS") == "1" or not (isinstance(m, dict) and m.get("role") == "assistant"
-                                                      and not _text_of(m.get("content")).strip()
-                                                      and not _has_image(m.get("content")) and not m.get("tool_calls"))]
+        messages = self._without_empty_turns(messages)
         if self._is_hy4 and kwargs:
             from serve import hy4_dialect
             kwargs = hy4_dialect.template_kwargs(kwargs)
