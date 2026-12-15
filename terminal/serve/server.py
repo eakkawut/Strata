@@ -6578,7 +6578,7 @@ class Service:
         # a reply that ends inside a call).  Qwen's XML form only.  A request's "tool_grammar": false runs it without.
         if sampling and TOOL_GRAMMAR_KEY in sampling:
             sampling = {k: v for k, v in sampling.items() if k != TOOL_GRAMMAR_KEY}   # (never a client's)
-        if (declared and self.family is None and self.parser_cls is OutputParser
+        if (declared and self.family in (None, "qwen4") and self.parser_cls is OutputParser
                 and getattr(self.engine, "can_tool_grammar", False) is True
                 and (sampling or {}).get("tool_grammar") is not False):
             spec = tool_grammar_spec(with_history_tools(tools, sampling))
