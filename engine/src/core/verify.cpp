@@ -1090,6 +1090,7 @@ void Verifier::redraw_open_rows(int T, int64_t pos0, uint64_t open, const strata
 bool Verifier::tg_redraw_row(int row, const strata::core::ToolGrammarState& st, const strata::core::ToolGrammarSpec& sp,
                              strata::kernels::SamplerParams s2, int64_t pos, std::string& err) {
     const OnDevice on_device(device_);
+    const int32_t refused = ((volatile int32_t*) h_out_)[row];   // (read before the draw writes the row again)
     tg_mask_host_.resize((size_t) n_vocab_);
     if (strata::core::tool_grammar_mask(st, *tg_vocab_, sp, tg_mask_host_.data(), n_vocab_) <= 0) return true;   // (no way on: keep the pick)
     const size_t bytes = (size_t) n_vocab_ * sizeof(float);
@@ -1112,6 +1113,11 @@ bool Verifier::tg_redraw_row(int row, const strata::core::ToolGrammarState& st, 
         return false;
     }
     ++tg_redraws_;
+    static const char* const kMode[] = {"out", "open", "name", "between", "parameter name", "value", "close"};
+    const unsigned m = (unsigned) st.mode;
+    std::fprintf(stderr, "strata serve: tool grammar: at position %lld (%s of a call) token %d is not allowed: drawn again, "
+                         "token %d (%llu so far)\n", (long long) pos + 1, m < 7 ? kMode[m] : "?", refused,
+                 ((volatile int32_t*) h_out_)[row], (unsigned long long) tg_redraws_);
     return true;
 }
 
