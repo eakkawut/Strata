@@ -1196,6 +1196,9 @@ struct Options {
     std::string bias_file;
     float bias_value = 0.0f;
     int bias_gate = 32;
+    /// --serve: the tool-call grammar (core/tool_grammar.hpp): the vocabulary's bytes and markers
+    /// (tools/make_tool_grammar_vocab.py).  A request that brings its tools (tg=) cannot write a call they do not allow.
+    std::string tool_grammar;
     /// The MTP's own window cap (0 = --spec): with --spec 6 --mtp-max-t 4 the long windows come from suffix matches.
     int mtp_max_t = 0;
     /// --lookup-chain K (opt-in, 0 = off): prompt lookup CHAINED after the MTP's proposal.  The suffix drafter matches
@@ -4363,6 +4366,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-trim-stage-weights") { o.trim_stage_weights = false; o.trim_stage_flag = 0; }
         else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(next("--suffix-draft")));
         else if (a == "--bias-file") o.bias_file = next("--bias-file");
+        else if (a == "--tool-grammar") o.tool_grammar = next("--tool-grammar");
         else if (a == "--bias-value") o.bias_value = std::strtof(next("--bias-value"), nullptr);
         else if (a == "--bias-gate") o.bias_gate = std::max(0, std::min(strata::core::kBiasGateMaxWindow, std::atoi(next("--bias-gate"))));
         else if (a == "--mtp-max-t") o.mtp_max_t = std::max(0, std::atoi(next("--mtp-max-t")));
@@ -17227,6 +17231,19 @@ int main(int argc, char** argv) {
                          standing_marks.on() ? "the reasoning is not biased" : "the list names no reasoning markers, so the reasoning is biased too",
                          o.bias_file.c_str());
         }
+        // --tool-grammar: the tool-call grammar's vocabulary (core/tool_grammar.hpp).  A file that cannot be used stops the
+        // start, as the bias file does.
+        strata::core::ToolGrammarVocab tg_vocab;   // (outlives the verifier's pointer: this scope is the server's)
+        if (!o.tool_grammar.empty()) {
+            std::string why;
+            if (!strata::core::load_tool_grammar_vocab(o.tool_grammar, (int64_t) n_vocab, tg_vocab, why)) {
+                std::printf("ERR --tool-grammar %s: %s\n", o.tool_grammar.c_str(), why.c_str());
+                return 1;
+            }
+            ver.set_tool_grammar_vocab(&tg_vocab);
+            std::fprintf(stderr, "strata serve: tool-call grammar from %s: a request's tools (tg=) are the only calls it can write\n",
+                         o.tool_grammar.c_str());
+        }
         // what the server's Monitor tab shows (servers before 0.1.8 skip unknown lines until READY)
         {
             size_t free_b = 0, total_b = 0;
@@ -17467,7 +17484,7 @@ int main(int argc, char** argv) {
             }
         }
         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
-        std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
+        std::printf("READY %lld stop hold holdb%s\n", (long long) o.max_context, tg_vocab.on() ? " tg" : "");   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
         std::fflush(stdout);
         std::string line;
         int64_t rounds = 0;
@@ -17866,6 +17883,8 @@ int main(int argc, char** argv) {
             bool pad_bias_free = false;     ///< verifier slot has no allocated logit bias; safe to reset on host
             bool gated = false;             ///< its request runs under the standing bias: every window gives the verifier its reach (core/bias_gate.hpp)
             strata::core::BiasGateTrack gate_track;   ///< ... from this: whether the reply is inside its reasoning, and where its answer began
+            std::shared_ptr<const strata::core::ToolGrammarSpec> tg;   ///< the request's tools for the tool-call grammar (null = none)
+            strata::core::ToolGrammarTrack tg_track;                  ///< ... and where its reply is in it
             bool co_pending = false;        ///< a co-read follower still waiting for its BGEN
             int64_t co_until_window = 0;    ///< bounded even when a follower is cancelled
             Clock::time_point co_until_time{};
@@ -18311,6 +18330,13 @@ int main(int argc, char** argv) {
         // the standing bias keeps the "not gated" its set_slot_logit_bias left.
         auto slot_gate_reach = [&](int b) {
             BSlot& ps = bs[(size_t) b];
+            if (tg_vocab.on()) {   // the tool-call grammar: the slot's tools and where its reply is (an idle slot: none)
+                const strata::core::ToolGrammarSpec* sp = ps.active ? ps.tg.get() : nullptr;
+                ver.set_slot_tool_grammar(b, sp, sp != nullptr ? strata::core::tool_grammar_track(ps.tg_track, ps.ids.data(), (int64_t) ps.ids.size(),
+                                                                                                    tg_vocab, *sp)
+                                                               : strata::core::ToolGrammarState{},
+                                          (int64_t) ps.reply0 - 1);
+            }
             if (!ps.gated) return;
             ver.set_slot_bias_gate_reach(b, strata::core::bias_gate_track_reach(ps.gate_track, ps.ids.data(), (int64_t) ps.ids.size(), ps.reply0,
                                                                                standing_listed.data(), (int64_t) n_vocab, o.bias_gate,
@@ -20354,6 +20380,7 @@ int main(int argc, char** argv) {
             int req_penalty_last_n = 0;
             long long req_pen_from = -1;   // pen_from=N: this request continues one that began at token N (the last token of the original prompt): the penalty window starts there
             std::string req_bias_text;
+            std::string req_tg_text;   // tg=<hex>: the request's tools for the tool-call grammar (core/tool_grammar.hpp)
             bool req_bias_present = false;
             bool req_standing_off = false;   // standing_bias=0: this request runs without the server's standing bias
             int req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
@@ -20419,6 +20446,7 @@ int main(int argc, char** argv) {
                     const std::string key = tok.substr(0, eq);
                     const float fv = std::strtof(tok.c_str() + eq + 1, nullptr);
                     if (key == "logit_bias") { req_bias_text = tok.substr(eq + 1); req_bias_present = true; }
+                    else if (key == "tg") req_tg_text = tok.substr(eq + 1);
                     else if (key == "standing_bias") req_standing_off = std::atoi(tok.c_str() + eq + 1) == 0;
                     else if (key == "pen_from") req_pen_from = std::atoll(tok.c_str() + eq + 1);
                     else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
@@ -20510,6 +20538,17 @@ int main(int argc, char** argv) {
             if (req_bias_present && !strata::core::parse_logit_bias(req_bias_text, (int) n_vocab, req_bias, bias_error)) {
                 std::printf("ERR logit_bias: %s\n", bias_error.c_str());
                 continue;
+            }
+            // tg=: the request's tools; the grammar holds only on an engine started with --tool-grammar
+            std::shared_ptr<const strata::core::ToolGrammarSpec> req_tg;
+            if (!req_tg_text.empty() && tg_vocab.on()) {
+                auto spec = std::make_shared<strata::core::ToolGrammarSpec>();
+                std::string tg_error;
+                if (!strata::core::parse_tool_grammar_spec(req_tg_text, *spec, tg_error)) {
+                    std::printf("ERR %s\n", tg_error.c_str());
+                    continue;
+                }
+                req_tg = std::move(spec);
             }
             // the standing bias (--bias-file) for a request that brings none: the same array every time, gated by the reply
             const bool req_gated = !req_bias_present && !req_standing_off && !standing_bias.empty();
@@ -21028,6 +21067,7 @@ int main(int argc, char** argv) {
                     sl = BSlot{};
                     sl.pad_bias_free = req_bias.empty();
                     sl.gated = req_gated;
+                    sl.tg = req_tg;
                     sl.ids = std::move(held);
                     sl.checks = std::move(kept);
                     sl.cvec = held_cvec;
@@ -23563,6 +23603,7 @@ int main(int argc, char** argv) {
             size_t gate_gen0 = consumed.size();
             if (req_pen_from >= 0) gate_gen0 = std::min<size_t>(gate_gen0, (size_t) req_pen_from);
             strata::core::BiasGateTrack gate_track;   // ... and whether it is inside its reasoning, which is never biased
+            strata::core::ToolGrammarTrack tg_track;   // where the reply is in the tool-call grammar (req_tg)
             const char* finish = "length";
             // GEN hold=N:ID: on until ID is emitted; meanwhile the request's cap is min(max_new, N)
             bool hold_on = req_hold_n > 0 && req_hold_id >= 0;
@@ -24806,6 +24847,11 @@ int main(int argc, char** argv) {
                     cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
                                cudaMemcpyHostToDevice);
                 }
+                if (tg_vocab.on())   // the tool-call grammar: the request's tools and where the reply consumed so far is in a call
+                    ver.set_tool_grammar(req_tg.get(), req_tg ? strata::core::tool_grammar_track(tg_track, consumed.data(), (int64_t) consumed.size(),
+                                                                                                tg_vocab, *req_tg)
+                                                              : strata::core::ToolGrammarState{},
+                                         (int64_t) gate_gen0 - 1);
                 if (req_gated)   // the standing bias's gate: the reach of the reply consumed so far (the verifier steps through the window)
                     ver.set_bias_gate_reach(strata::core::bias_gate_track_reach(gate_track, consumed.data(), (int64_t) consumed.size(),
                                                                                (int64_t) gate_gen0, standing_listed.data(), (int64_t) n_vocab,
@@ -25482,6 +25528,7 @@ int main(int argc, char** argv) {
                     sl = BSlot{};
                     sl.pad_bias_free = req_bias.empty();
                     sl.gated = req_gated;
+                    sl.tg = req_tg;
                     const auto tc2 = Clock::now();   // (the slot's old checkpoints freed)
                     sl.active = true;
                     sl.req_gen = next_batch_gen++;

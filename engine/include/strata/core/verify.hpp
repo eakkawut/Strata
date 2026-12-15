@@ -29,6 +29,7 @@
 #include "strata/core/flag_order.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
+#include "strata/core/tool_grammar.hpp"
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
 #endif
@@ -202,6 +203,38 @@ public:
         gate_reach_ = reach;
         if (next_) next_->set_bias_gate_reach(reach);
     }
+    /// THE TOOL-CALL GRAMMAR (core/tool_grammar.hpp): inside a tool call, a pick the call's form does not allow is drawn
+    /// again from the tokens it allows.  `v` is the vocabulary's bytes (--tool-grammar; outlives the verifier), null = off.
+    void set_tool_grammar_vocab(const strata::core::ToolGrammarVocab* v) {
+        tg_vocab_ = v != nullptr && v->on() ? v : nullptr;
+        if (next_) next_->set_tool_grammar_vocab(v);
+    }
+    /// The solo request's tools (null = no grammar), its state after the tokens the state has consumed (the fed-back
+    /// head not included) and the first position whose pick is the reply's (a merged first window holds prompt rows:
+    /// their picks are not constrained).  Set before every window.
+    void set_tool_grammar(const strata::core::ToolGrammarSpec* sp, const strata::core::ToolGrammarState& st, int64_t pick_from) {
+        tg_spec_ = sp;
+        tg_state_ = st;
+        tg_pick_from_ = pick_from;
+        if (next_) next_->set_tool_grammar(sp, st, pick_from);
+    }
+    /// The same for a batch slot, before every batch window that holds it.
+    void set_slot_tool_grammar(int slot, const strata::core::ToolGrammarSpec* sp, const strata::core::ToolGrammarState& st,
+                               int64_t pick_from) {
+        if (slot >= 0) {
+            if ((size_t) slot >= slot_tg_spec_.size()) {
+                slot_tg_spec_.resize((size_t) slot + 1, nullptr);
+                slot_tg_state_.resize((size_t) slot + 1);
+                slot_tg_from_.resize((size_t) slot + 1, 0);
+            }
+            slot_tg_spec_[(size_t) slot] = sp;
+            slot_tg_state_[(size_t) slot] = st;
+            slot_tg_from_[(size_t) slot] = pick_from;
+        }
+        if (next_) next_->set_slot_tool_grammar(slot, sp, st, pick_from);
+    }
+    /// The picks the grammar drew again since the verifier began.
+    uint64_t tool_grammar_redraws() const { return tg_redraws_; }
 
     /// The penalty histories for `sampling_.penalty_last_n`: ONE ROW PER WINDOW ROW, T rows of `history_len`
     /// int32 slots at that stride (`strata::kernels::penalty_rows` builds them), most recent token LAST, unused
@@ -705,6 +738,20 @@ private:
     uint64_t gate_redo_rows(int T, uint64_t open, int row0 = 0) const;   ///< closed rows whose argmax token (h_out_) is a listed token
     uint64_t gate_open_rows(int T, const int32_t* tokens) const;   ///< the rows of a solo window drawn without the bias (bit t)
     void redraw_open_rows(int T, int64_t pos0, uint64_t open, const strata::kernels::SamplerParams& sp);
+    const strata::core::ToolGrammarVocab* tg_vocab_ = nullptr;   ///< set_tool_grammar_vocab (null = off)
+    const strata::core::ToolGrammarSpec* tg_spec_ = nullptr;     ///< set_tool_grammar: the solo request's tools
+    strata::core::ToolGrammarState tg_state_;
+    int64_t tg_pick_from_ = 0;
+    std::vector<const strata::core::ToolGrammarSpec*> slot_tg_spec_;   ///< set_slot_tool_grammar, per slot
+    std::vector<strata::core::ToolGrammarState> slot_tg_state_;
+    std::vector<int64_t> slot_tg_from_;
+    std::vector<float> tg_mask_host_;
+    float* tg_mask_dev_ = nullptr;
+    uint64_t tg_redraws_ = 0;
+    bool tg_redraw_row(int row, const strata::core::ToolGrammarState& st, const strata::core::ToolGrammarSpec& sp,
+                       strata::kernels::SamplerParams s2, int64_t pos, std::string& err);
+    bool tg_fix_solo(int T, const int32_t* tokens, int64_t pos0, std::string& err);   ///< after a solo window's picks
+    bool tg_fix_batch(int S, std::string& err);                                        ///< after a batch window's picks
     int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)
     unsigned long long* rr_stats_ = nullptr;   ///< STRATA_ROUTE_RESIDENT's counters on device_ (#1578); null: none
     std::atomic<bool> released_{false};  ///< #267: release_gpu_waits ran (maybe on the watchdog thread): no more windows

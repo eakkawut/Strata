@@ -876,6 +876,7 @@ Verifier::~Verifier() {
     if (tap_scratch_) cudaFree(tap_scratch_);
     if (h_tap_) cudaFreeHost(h_tap_);
     if (logit_bias_device_) cudaFree(logit_bias_device_);
+    if (tg_mask_dev_) cudaFree(tg_mask_dev_);
     for (float* b : slot_bias_dev_) if (b) cudaFree(b);
     if (slot_hist_d_) cudaFree(slot_hist_d_);
     if (cs_ && cs_ != ext_stream_) cudaStreamDestroy(cs_);   // set_stream: the stage's stream, shared, not ours
@@ -1080,6 +1081,94 @@ void Verifier::redraw_open_rows(int T, int64_t pos0, uint64_t open, const strata
                                        m_out_ + a, cs_);
         a = b;
     }
+}
+
+// THE TOOL-CALL GRAMMAR (core/tool_grammar.hpp).  A window's picks are made as always; then, for each row whose pick is
+// inside a tool call (its state after the window's tokens 0..t), a pick the call's form does not allow is drawn again
+// from the logits with every other token masked out - the same row, the same Philox position, the same sampler.  Rows
+// outside a call (nearly all of them) cost a host step on their token: the grammar never slows plain text.
+bool Verifier::tg_redraw_row(int row, const strata::core::ToolGrammarState& st, const strata::core::ToolGrammarSpec& sp,
+                             strata::kernels::SamplerParams s2, int64_t pos, std::string& err) {
+    const OnDevice on_device(device_);
+    tg_mask_host_.resize((size_t) n_vocab_);
+    if (strata::core::tool_grammar_mask(st, *tg_vocab_, sp, tg_mask_host_.data(), n_vocab_) <= 0) return true;   // (no way on: keep the pick)
+    const size_t bytes = (size_t) n_vocab_ * sizeof(float);
+    if (tg_mask_dev_ == nullptr && cudaMalloc((void**) &tg_mask_dev_, bytes) != cudaSuccess) {
+        tg_mask_dev_ = nullptr;
+        err = "verify: the tool grammar's mask allocation failed";
+        return false;
+    }
+    if (cudaMemcpyAsync(tg_mask_dev_, tg_mask_host_.data(), bytes, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+        err = "verify: the tool grammar's mask copy failed";
+        return false;
+    }
+    s2.logit_bias = tg_mask_dev_;   // (the mask alone: inside a call the request's own bias has nothing to add)
+    s2.penalty_last_n = 0;
+    s2.counter = (uint64_t) pos;
+    strata::kernels::sample_tokens(head_logits_ + (size_t) row * (size_t) n_vocab_, 1, (int) n_vocab_, nullptr, 0, s2,
+                                   m_out_ + row, cs_);
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) {   // (the mask buffer is reused by the next row)
+        err = "verify: the tool grammar's draw failed";
+        return false;
+    }
+    ++tg_redraws_;
+    return true;
+}
+
+bool Verifier::tg_fix_solo(int T, const int32_t* tokens, int64_t pos0, std::string& err) {
+    if (tg_vocab_ == nullptr || tg_spec_ == nullptr || tokens == nullptr) return true;
+    strata::core::ToolGrammarState st = tg_state_;
+    bool prepared = false;
+    for (int t = 0; t < T; ++t) {
+        // row t picks the token after tokens[0..t]: a draft the grammar refuses ends the rows that can be kept (the pick
+        // before it is a token the grammar allows, so it is not that draft)
+        if (!strata::core::tool_grammar_step(st, tokens[t], *tg_vocab_, *tg_spec_)) break;
+        const int32_t pick = ((volatile int32_t*) h_out_)[t];
+        if (!st.out() && pos0 + t >= tg_pick_from_ && !strata::core::tool_grammar_allows(st, pick, *tg_vocab_, *tg_spec_)) {
+            if (!prepared) {
+                ensure_full_logits(T, false);
+                ensure_head_logits(T);
+                prepared = true;
+            }
+            if (!tg_redraw_row(t, st, *tg_spec_, sampling_, pos0 + t, err)) return false;
+        }
+        if (t + 1 < T && ((volatile int32_t*) h_out_)[t] != tokens[t + 1]) break;   // the rows after it are not kept
+    }
+    return true;
+}
+
+bool Verifier::tg_fix_batch(int S, std::string& err) {
+    if (tg_vocab_ == nullptr) return true;
+    bool any = false;
+    for (int t = 0; t < S && !any; ++t) {
+        const int b = last_rows_[t];
+        any = b >= 0 && (size_t) b < slot_tg_spec_.size() && slot_tg_spec_[(size_t) b] != nullptr;
+    }
+    if (!any) return true;
+    std::vector<strata::core::ToolGrammarState> st = slot_tg_state_;
+    std::vector<uint8_t> done(slot_tg_spec_.size(), 0);
+    bool prepared = false;
+    for (int t = 0; t < S; ++t) {
+        const int b = last_rows_[t];
+        if (b < 0 || (size_t) b >= slot_tg_spec_.size() || slot_tg_spec_[(size_t) b] == nullptr || done[(size_t) b]) continue;
+        const strata::core::ToolGrammarSpec& sp = *slot_tg_spec_[(size_t) b];
+        strata::core::ToolGrammarState& s = st[(size_t) b];
+        if (!strata::core::tool_grammar_step(s, last_tokens_[t], *tg_vocab_, sp)) { done[(size_t) b] = 1; continue; }
+        const int32_t pick = ((volatile int32_t*) h_out_)[t];
+        if (!s.out() && last_pos_b_[t] >= slot_tg_from_[(size_t) b] && !strata::core::tool_grammar_allows(s, pick, *tg_vocab_, sp)) {
+            if (!prepared) {
+                ensure_full_logits(S, false);
+                prepared = true;
+            }
+            if (!tg_redraw_row(t, s, sp, slot_sp_[(size_t) b], last_pos_b_[t], err)) return false;
+        }
+        for (int u = t + 1; u < S; ++u)   // the slot's next row is kept only while this pick is its token
+            if (last_rows_[u] == b) {
+                if (((volatile int32_t*) h_out_)[t] != last_tokens_[u]) done[(size_t) b] = 1;
+                break;
+            }
+    }
+    return true;
 }
 
 bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
@@ -5459,6 +5548,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 return false;
             }
     }
+    if (!measure && !tg_fix_solo(T, tokens, pos0, err)) return false;   // the tool-call grammar (tool_grammar.hpp)
     for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     if (tap_file_ != nullptr && !batch_rec_) tap_write(T, tokens, pos0);
     note_nonfinite(T, nullptr);
@@ -7220,7 +7310,7 @@ bool Verifier::sample_rows(int S, std::string& err) {
         SamplerSlotRow row{}; row.params = sp; row.logits_row = t; row.out_idx = t;
         draws.push_back(row);
     }
-    if (draws.empty()) return true;
+    if (draws.empty()) return tg_fix_batch(S, err);   // (the tool-call grammar sees every row)
     std::vector<int32_t> hrows;
     if (max_hlen > 0) {
         std::vector<const int32_t*> tails(slots_.size(), nullptr);
@@ -7262,7 +7352,7 @@ bool Verifier::sample_rows(int S, std::string& err) {
                                           row.history, row.history_len, row.params, m_out_ + row.out_idx, cs_);
     }
     if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
-    return true;
+    return tg_fix_batch(S, err);
 #else
     bool any = false;
     std::vector<int32_t> hrows;
@@ -7278,7 +7368,7 @@ bool Verifier::sample_rows(int S, std::string& err) {
         any = true;
     }
     if (any && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
-    return true;
+    return tg_fix_batch(S, err);
 #endif
 }
 

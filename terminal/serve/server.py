@@ -90,6 +90,8 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     FIT_MIN_ROOM,
     HIGH_EFFORT,
     HOLD_KEY,
+    TOOL_GRAMMAR_KEY,
+    tool_grammar_spec,
     IMAGE_PAD,
     IM_END,
     KEEPALIVE_S,
@@ -911,6 +913,7 @@ class StrataEngine:
         self.tail_role_token = inkling_dialect.tail_role_token_of(args)   # the engine's --tail-role-token (-1: none): where its prompt checkpoint sits (_slot_prefix)
         self.can_stop = False           # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.can_hold = False            # the engine takes GEN hold=N:ID (READY <ctx> ... hold)
+        self.can_tool_grammar = False    # the engine was started with --tool-grammar and takes GEN tg=<hex> (READY ... tg)
         self.can_hold_batch = False      # ... and its --batch slots end at the hold too, BDONE hold (READY ... holdb)
         self.last = {}
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
@@ -999,6 +1002,7 @@ class StrataEngine:
                 self.can_stop = "stop" in f[2:]
                 self.can_hold = "hold" in f[2:]
                 self.can_hold_batch = "holdb" in f[2:]
+                self.can_tool_grammar = "tg" in f[2:]
                 break
         loading.set()
         if self.max_context <= 0:
@@ -1700,6 +1704,11 @@ class StrataEngine:
         # without it.  Nothing is sent otherwise, so an engine started without the option sees the line it always saw.
         if sampling.get("standing_bias") is False:
             keys += " standing_bias=0"
+        # the tool-call grammar (TOOL_GRAMMAR_KEY, set by the server for an engine that says "tg"): the request's tools
+        tg = sampling.get(TOOL_GRAMMAR_KEY)
+        if (isinstance(tg, str) and tg and not (hy4 or inkling or ling32 or split or q4s)
+                and all(c in "0123456789abcdef" for c in tg)):
+            keys += " tg=" + tg
         return keys + StrataEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
 
     @staticmethod
@@ -6564,6 +6573,17 @@ class Service:
         # the names the parser takes as declared: the request's tools and those its history called (#4663)
         declared = [t.get("name") for t in with_history_tools(tools, sampling) or []
                     if isinstance(t, dict) and isinstance(t.get("name"), str)]
+        # the tool-call grammar: an engine that says "tg" takes the request's tools and cannot write a call they do not
+        # allow (a tool it was not given, a parameter its tool does not take, a call closed before its required parameters,
+        # a reply that ends inside a call).  Qwen's XML form only.  A request's "tool_grammar": false runs it without.
+        if sampling and TOOL_GRAMMAR_KEY in sampling:
+            sampling = {k: v for k, v in sampling.items() if k != TOOL_GRAMMAR_KEY}   # (never a client's)
+        if (declared and self.family is None and self.parser_cls is OutputParser
+                and getattr(self.engine, "can_tool_grammar", False) is True
+                and (sampling or {}).get("tool_grammar") is not False):
+            spec = tool_grammar_spec(with_history_tools(tools, sampling))
+            if spec:
+                sampling = {**(sampling or {}), TOOL_GRAMMAR_KEY: spec}
         # (a): armed for a request with tools, across OutputParser, JsonOutputParser, Hy4OutputParser and InklingOutputParser
         hold = ToolMarkupHold(bool(self.tool_markup_retry and declared and self.family is None
                                    and issubclass(self.parser_cls, OutputParser)))

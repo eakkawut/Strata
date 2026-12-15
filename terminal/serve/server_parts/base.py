@@ -137,6 +137,37 @@ REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my 
 HOLD_KEY = "_strata_hold"
 KEEP_CKPT_KEY = "_strata_keep_ckpt"     # Inkling: a later pass of one request - the engine keeps the slot's prompt-end checkpoint (ckpt=0; the server sets it)
 
+# The tool-call grammar (engine/include/strata/core/tool_grammar.hpp): the request's tools, for an engine that says "tg" in
+# READY, as GEN tg=<hex>.  The server's own key in `sampling`, never a client's.
+TOOL_GRAMMAR_KEY = "_strata_tool_grammar"
+
+
+def tool_grammar_spec(tools) -> str | None:
+    """The engine's tg= value for a request's tools: hex of one line per tool, tab-separated - the name, then one field per
+    parameter (`1` required / `0` not, before its name), or `*` when the schema names no parameters (any name).  None when
+    a name cannot be written in the call's form: then no grammar, so the model stays free to call every tool it was given."""
+    lines = []
+    for t in tools or []:
+        if not isinstance(t, dict):
+            continue
+        name = t.get("name")
+        if not isinstance(name, str) or not name or any(c in name for c in "\t\n\r>"):
+            return None
+        params = t.get("parameters")
+        props = params.get("properties") if isinstance(params, dict) else None
+        req = params.get("required") if isinstance(params, dict) else None
+        fields = [name]
+        if (isinstance(props, dict) and 0 < len(props) <= 64
+                and all(isinstance(k, str) and k and not any(c in k for c in "\t\n\r>") for k in props)):
+            need = {r for r in req if isinstance(r, str)} if isinstance(req, list) else set()
+            fields += [("1" if k in need else "0") + k for k in props]
+        else:
+            fields.append("*")
+        lines.append("\t".join(fields))
+    if not lines:
+        return None
+    return "\n".join(lines).encode("utf-8").hex()
+
 
 # #728: opt-in handling of reasoning that repeats whole passages (which the single-token guard above cannot see).
 # "reasoning_loop_recovery": "stop" ends the reply there; "recover" (or true) goes on from the same output with the
