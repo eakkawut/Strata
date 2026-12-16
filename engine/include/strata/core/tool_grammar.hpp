@@ -23,7 +23,8 @@
 //     every required parameter is written), whitespace before either;
 //   - the parameter's name: one of the tool's parameters not yet written in this call, then `>` (any name without
 //     `<`, `>` or a line break when the tool's schema names no parameters);
-//   - after `</function>`: whitespace, then the `</tool_call>` token.
+//   - after `</function>`: whitespace, then `</tool_call>` (its token, or the same text: the model writes either).
+// Whitespace between the parts is allowed up to kWsMax bytes: a model whose own choice is refused cannot loop on it.
 // A VALUE is free text up to `</parameter>`, but it cannot hold a special token (the end of the turn, another
 // `<tool_call>`): the reply cannot end inside a call.  Outside a call nothing is constrained.
 //
@@ -73,6 +74,7 @@ struct ToolGrammarState {
     uint32_t len = 0;       ///< the characters of the literal / candidate written so far
     uint32_t vmatch = 0;    ///< Value: the characters of `</parameter>` written so far
     uint64_t used = 0;      ///< bit j: the call's tool's params[j] is written
+    uint32_t ws = 0;        ///< whitespace bytes written where the form allows them (Open, Between, Close): at most kWsMax
     bool out() const { return mode == ToolGrammarMode::Out; }
 };
 
@@ -86,6 +88,10 @@ inline constexpr uint32_t kOpenN = sizeof(kOpen) - 1, kParamN = sizeof(kParam) -
                           kParamEndN = sizeof(kParamEnd) - 1, kCallEndN = sizeof(kCallEnd) - 1;
 
 inline bool ws(uint8_t c) { return c == ' ' || c == '\n' || c == '\r' || c == '\t'; }
+/// The whitespace a call's form allows between its parts is a line break or two: a model that keeps writing it is looping
+/// (its own choice refused), so past this many bytes it has to write the part itself.
+inline constexpr uint32_t kWsMax = 16;
+inline bool ws_ok(ToolGrammarState& s) { return ++s.ws <= kWsMax; }
 
 inline uint64_t all_params(const ToolGrammarSpec::Tool& t) {
     const size_t n = t.params.size();
@@ -122,6 +128,7 @@ inline void enter_between(ToolGrammarState& s) {
     s.mode = ToolGrammarMode::Between;
     s.cand = -1;
     s.len = 0;
+    s.ws = 0;
 }
 }  // namespace tg_detail
 
@@ -133,7 +140,7 @@ inline bool tool_grammar_byte(ToolGrammarState& s, uint8_t b, const ToolGrammarS
     case M::Out:
         return true;
     case M::Open:
-        if (s.len == 0 && ws(b)) return true;
+        if (s.len == 0 && ws(b)) return ws_ok(s);
         if ((uint8_t) kOpen[s.len] != b) return false;
         if (++s.len == kOpenN) { s.mode = M::Name; s.cand = -1; s.len = 0; }
         return true;
@@ -153,7 +160,7 @@ inline bool tool_grammar_byte(ToolGrammarState& s, uint8_t b, const ToolGrammarS
     case M::Between: {
         if (s.tool < 0 || s.tool >= (int) sp.tools.size()) return false;
         const auto& t = sp.tools[(size_t) s.tool];
-        if (s.len == 0 && ws(b)) return true;
+        if (s.len == 0 && ws(b)) return ws_ok(s);
         const bool can_param = t.free || (all_params(t) & ~s.used) != 0;
         const bool can_end = (t.required & ~s.used) == 0;
         // the two literals share their first byte `<`
@@ -175,7 +182,7 @@ inline bool tool_grammar_byte(ToolGrammarState& s, uint8_t b, const ToolGrammarS
         if ((uint8_t) lit[s.len] != b) return false;
         if (++s.len == n) {
             if (s.cand == 0) { s.mode = M::PName; s.cand = -1; s.len = 0; }
-            else { s.mode = M::Close; s.cand = -1; s.len = 0; }
+            else { s.mode = M::Close; s.cand = -1; s.len = 0; s.ws = 0; }
         }
         return true;
     }
@@ -214,9 +221,8 @@ inline bool tool_grammar_byte(ToolGrammarState& s, uint8_t b, const ToolGrammarS
             s.vmatch = b == '<' ? 1 : 0;   // (`<` appears in `</parameter>` only at its start)
         }
         return true;
-    case M::Close:
-        if (s.cand != 1) return ws(b);   // the `</tool_call>` token comes next (tool_grammar_step)
-        if (s.len == 0 && ws(b)) return true;   // a vocabulary without that token: the literal
+    case M::Close:   // `</tool_call>`: its token (tool_grammar_step) or the same text, which the server reads alike
+        if (s.len == 0 && ws(b)) return ws_ok(s);
         if ((uint8_t) kCallEnd[s.len] != b) return false;
         if (++s.len == kCallEndN) s = ToolGrammarState{};
         return true;
@@ -235,7 +241,7 @@ inline bool tool_grammar_step(ToolGrammarState& s, int32_t tok, const ToolGramma
         return true;
     }
     if (tok < 0 || (size_t) tok >= v.text.size() || v.text[(size_t) tok] == 0) {   // a special token
-        if (s.mode == M::Close && s.cand != 1 && tok == v.call_close) {
+        if (s.mode == M::Close && s.len == 0 && tok == v.call_close) {
             s = ToolGrammarState{};
             return true;
         }
@@ -243,7 +249,6 @@ inline bool tool_grammar_step(ToolGrammarState& s, int32_t tok, const ToolGramma
     }
     const std::string& bytes = v.bytes[(size_t) tok];
     for (unsigned char b : bytes) {
-        if (s.mode == M::Close && v.call_close < 0 && s.cand != 1) { s.cand = 1; s.len = 0; }   // (the closer is text)
         if (!tool_grammar_byte(s, b, sp)) return false;
         if (s.mode == M::Out) return true;   // (the text closer ended the call: the rest of the token is free)
     }
