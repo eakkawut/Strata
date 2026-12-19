@@ -1291,6 +1291,7 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     if (limits.admit) {
         std::string why;
         if (!limits.admit(session_read_peak_bytes(size), why)) {
+            limits.admit_refused = true;
             st.error = SessionError::memory;
             error = "session file: " + why;
             return false;

@@ -17877,6 +17877,8 @@ int main(int argc, char** argv) {
             // instead of reading its history again (see `slot_source` in the request path).
             std::vector<int32_t> ids;
             int64_t reply0 = 0;            ///< the index in `ids` where its penalty window starts (the last prompt token; 0 with STRATA_PENALTY_PROMPT=1)
+            int64_t prompt_last = 0;       ///< the index in `ids` of the last prompt token: the tool-call grammar checks the picks from there
+                                           ///< (not reply0: a continued request's penalty window starts in its prompt, whose rows are no picks)
             int pen_n = 0;                 ///< its request's penalty window (penalty_last_n) when it has a repeat / frequency / presence penalty, else 0
             bool cached = false;           ///< idle, and its sessions still hold `ids`
             bool pad_ready = false;         ///< idle slot's sampler has been reset to plain greedy, with no bias
@@ -18335,7 +18337,7 @@ int main(int argc, char** argv) {
                 ver.set_slot_tool_grammar(b, sp, sp != nullptr ? strata::core::tool_grammar_track(ps.tg_track, ps.ids.data(), (int64_t) ps.ids.size(),
                                                                                                     tg_vocab, *sp)
                                                                : strata::core::ToolGrammarState{},
-                                          (int64_t) ps.reply0 - 1);
+                                          ps.prompt_last);
             }
             if (!ps.gated) return;
             ver.set_slot_bias_gate_reach(b, strata::core::bias_gate_track_reach(ps.gate_track, ps.ids.data(), (int64_t) ps.ids.size(), ps.reply0,
@@ -21089,6 +21091,7 @@ int main(int argc, char** argv) {
                         sl.reply0 = (int64_t) strata::kernels::penalty_window_from((size_t) (n - 1), rd_pen_prompt);
                         if (req_pen_from >= 0 && !rd_pen_prompt) sl.reply0 = std::min<int64_t>(sl.reply0, req_pen_from);
                     }
+                    sl.prompt_last = (int64_t) n - 1;
                     // the turn boundary the read checkpoints (the last <|im_start|> past where it starts, as the prompt
                     // path splits its read; #458: not the server's trailing effort turn)
                     if (req_ckpt && o.turn_token >= 0) {
@@ -21223,10 +21226,41 @@ int main(int argc, char** argv) {
                         strata::core::SessionReadLimits limits;
                         const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
                         pools_budget.shrink((size_t) -1);
-                        limits.admit = [floor, &o](uint64_t need, std::string& w) {
-                            const auto mem = strata::core::sample_host_memory();
-                            if (strata::core::conversation_memory_admit(mem ? std::optional<uint64_t>(mem->available) : std::nullopt,
-                                                                        need, floor)) return true;
+                        // The RAM to read it: the parked conversations of the RAM tier go first, oldest first, as a park makes
+                        // room for its snapshot (park_source).  Before 2026-12-20 the read gave up instead and the prompt was
+                        // read again: 13 such refusals in a day of four 1M slots, two of them 262k and 298k tokens (141 s and
+                        // 271 s) where the SSD held the conversation.  An evicted one goes to the SSD tier, not away.
+                        limits.admit = [&, floor](uint64_t need, std::string& w) {
+                            std::optional<strata::core::HostMemoryReading> mem;
+                            auto fits = [&] {
+                                mem = strata::core::sample_host_memory();
+                                return strata::core::conversation_memory_admit(
+                                    mem ? std::optional<uint64_t>(mem->available) : std::nullopt, need, floor);
+                            };
+                            bool ok = fits() || (strata::core::release_free_heap() && fits());
+                            size_t evicted = 0;
+                            if (!ok) {
+                                const strata::core::EvictForRam r = strata::core::evict_for_ram(
+                                    fits, [&] { return mem ? std::optional<uint64_t>(mem->available) : std::nullopt; },
+                                    [&]() -> size_t {
+                                        const size_t b = conversations.oldest_evictable_bytes();
+                                        if (b == 0 || !conversations.evict_oldest()) return 0;
+                                        if (spill_writer) {   // (the victim went to the background writer: its memory is back once written)
+                                            spill_writer->wait_idle();
+                                            spill_reclaim();
+                                        }
+                                        if (pools_budget.idle_bytes() > 0) pools_budget.shrink((size_t) -1);
+                                        return b;
+                                    },
+                                    conversations.slots(), need > UINT64_MAX - floor ? UINT64_MAX : need + floor,
+                                    (uint64_t) conversations.evictable_bytes());
+                                ok = r.fits;
+                                evicted = r.evicted;
+                            }
+                            if (evicted)
+                                std::fprintf(stderr, "strata serve: conversation cache: evicted %zu parked conversation%s from RAM to read %llu MiB back from the SSD tier%s\n",
+                                             evicted, evicted == 1 ? "" : "s", (unsigned long long) (need >> 20), ok ? "" : " (still short)");
+                            if (ok) return true;
                             w = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB plus a floor of " +
                                 std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " + ram_note(mem) + ")";
                             return false;
@@ -21235,11 +21269,12 @@ int main(int argc, char** argv) {
                                 (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why) &&
                             spill.take_serial(sp.serial, *spill_id, limits, image, why))
                             from_ssd = true;
-                        else
+                        else if (!limits.admit_refused)
                             spill.drop_serial(sp.serial);   // (limits that cannot be formed: the entry cannot be read here either)
+                        // (RAM short now: the entry stays on the SSD for a later turn - before 2026-12-20 it was deleted,
+                        // and the conversation's next turns read the whole prompt again)
                     } catch (const std::bad_alloc&) {
-                        why = "not enough RAM to read it";
-                        spill.drop_serial(sp.serial);
+                        why = "not enough RAM to read it";   // (the entry stays: RAM, not the file)
                     }
                     if (from_ssd) {
                         std::lock_guard<std::mutex> lk(spill_cost_mu);
@@ -23601,6 +23636,7 @@ int main(int argc, char** argv) {
             if (req_pen_from >= 0 && !pen_prompt) pen_gen0 = std::min<size_t>(pen_gen0, (size_t) req_pen_from);   // a continued request: its reply began earlier
             // where the reply starts for the standing bias's gate: only the reply opens it, never the prompt
             size_t gate_gen0 = consumed.size();
+            const int64_t tg_from = (int64_t) consumed.size() - 1;   // the last prompt token: the tool-call grammar checks the picks from there
             if (req_pen_from >= 0) gate_gen0 = std::min<size_t>(gate_gen0, (size_t) req_pen_from);
             strata::core::BiasGateTrack gate_track;   // ... and whether it is inside its reasoning, which is never biased
             strata::core::ToolGrammarTrack tg_track;   // where the reply is in the tool-call grammar (req_tg)
@@ -24851,7 +24887,7 @@ int main(int argc, char** argv) {
                     ver.set_tool_grammar(req_tg.get(), req_tg ? strata::core::tool_grammar_track(tg_track, consumed.data(), (int64_t) consumed.size(),
                                                                                                 tg_vocab, *req_tg)
                                                               : strata::core::ToolGrammarState{},
-                                         (int64_t) gate_gen0 - 1);
+                                         tg_from);
                 if (req_gated)   // the standing bias's gate: the reach of the reply consumed so far (the verifier steps through the window)
                     ver.set_bias_gate_reach(strata::core::bias_gate_track_reach(gate_track, consumed.data(), (int64_t) consumed.size(),
                                                                                (int64_t) gate_gen0, standing_listed.data(), (int64_t) n_vocab,
@@ -25545,6 +25581,7 @@ int main(int argc, char** argv) {
                         sl.reply0 = (int64_t) strata::kernels::penalty_window_from(live.size() > 0 ? live.size() - 1 : 0, pen_prompt);
                         if (req_pen_from >= 0 && !pen_prompt) sl.reply0 = std::min<int64_t>(sl.reply0, req_pen_from);   // a continued request (prompt + what it generated): the reply began earlier
                     }
+                    sl.prompt_last = live.size() > 0 ? (int64_t) live.size() - 1 : 0;
 #if defined(STRATA_HAVE_DFLASH2)
                     if (batch_df2) {
                         // the slot's first drafts: the last prompt row's taps (still in the verifiers from the admission's window) and the token it produced

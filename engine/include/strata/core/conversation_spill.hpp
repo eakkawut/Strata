@@ -461,8 +461,8 @@ public:
         if (!keep) {
             std::error_code ec;
             std::filesystem::remove(f, ec);
-        } else if (!ok) {
-            drop_serial(serial);   // (a file that does not read back is not tried again)
+        } else if (!ok && !limits.admit_refused) {
+            drop_serial(serial);   // (a file that does not read back is not tried again; one refused for RAM stays)
         }
         if (ok) out = std::move(image);
         return ok;

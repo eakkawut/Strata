@@ -231,6 +231,8 @@ struct SessionReadLimits {
     // the RAM PREFLIGHT: asked once the header and identity match and before any payload allocation, with what the
     // parse holds at its peak (session_read_peak_bytes); false refuses the file.  Not a reservation.
     std::function<bool(uint64_t need_bytes, std::string& why)> admit;
+    // set when `admit` refused the file: the file is fine, the RAM was short now (the SSD tier keeps it for a later read)
+    mutable bool admit_refused = false;
     SessionProgress progress;
 };
 // The largest file these limits admit (UINT64_MAX when one of them is open); session_file_read applies it.
