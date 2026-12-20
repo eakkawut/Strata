@@ -2083,13 +2083,18 @@ class StrataEngine:
             self.slot_cv.notify_all()
         return freed
 
-    YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one
+    # #656: a long prompt read gives way, at a chunk boundary, to a waiting request with much less to read - as often as one
+    # waits, once it has read GIVE_WAY_AFTER_S since it last took the control lines (so it always moves on; a give-way costs
+    # well under a second).  Two give-ways at most, as before, kept every later arrival out for the rest of the read: a
+    # 742K-token read held the other chats' next turns back for up to 9 minutes (GX10, 2026-12-19).
+    GIVE_WAY_AFTER_S = float(os.environ.get("STRATA_GIVE_WAY_AFTER_S") or 15)
 
-    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, prompt=None):
+    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, prompt=None, ids=None):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
         `after_epoch`: a request whose read gave way lets the requests waiting then go first.
-        `new`: the request's first admission (STRATA_ADMIT_SHORT_FIRST orders only these)."""
-        entry = [plen, time.monotonic(), new, prompt, cancel]           # (length, arrival, ordered: STRATA_ADMIT_SHORT_FIRST; the prompt and request, for STRATA_COALESCE_PREFILL)
+        `new`: the request's first admission (STRATA_ADMIT_SHORT_FIRST orders only these).
+        `ids`: its prompt, for what it still has to read (_read_need: whom a long read gives way to)."""
+        entry = [plen, time.monotonic(), new, prompt, cancel, ids, None]  # (length, arrival, ordered: STRATA_ADMIT_SHORT_FIRST; the prompt and request, for STRATA_COALESCE_PREFILL; the prompt and its need, for a give-way)
         with self.slot_cv:
             self.waiting += 1
             self.wait_lens.append(entry)
@@ -2152,6 +2157,7 @@ class StrataEngine:
                     self.slot_cv.notify_all()
         with self.slot_cv:
             self.ctl_epoch += 1
+            self._ctl_since = time.monotonic()      # (a long read gives way only after reading GIVE_WAY_AFTER_S from here)
             self.slot_cv.notify_all()
         return True
 
@@ -2318,10 +2324,40 @@ class StrataEngine:
                                                     self.slot_used[b]))
             return 0
 
-    def _shorter_waiting(self, plen: int) -> bool:
-        """#656: someone waits for the control lines with a prompt under half this one's: worth giving way to."""
+    def _read_need(self, e) -> int:
+        """What a waiting request still has to read (the caller holds slot_cv): its prompt less the longest start a slot
+        holds of it - a chat's next turn reads little however long the chat is.  The RAM and SSD tiers are the engine's,
+        so this can only overstate it.  Kept for 5 s (the slots change only at admissions and ends)."""
+        now = time.monotonic()
+        if len(e) < 7:
+            return e[0]
+        if e[6] is None or now - e[6][1] > 5.0:
+            ids = e[5]
+            if not ids:
+                need = e[0]
+            else:
+                agreed = {}
+                need = max(0, len(ids) - max((self._slot_prefix(b, ids, agreed) for b in range(self.batch)), default=0))
+            e[6] = (need, now)
+        return e[6][0]
+
+    def _shorter_waiting(self, prompt) -> int | None:
+        """#656: give way now?  Someone waits who has to read under half of what this read still has, and this read has
+        run GIVE_WAY_AFTER_S since it took the control lines.  -> that request's need (tokens to read), else None."""
+        if time.monotonic() - getattr(self, "_ctl_since", 0.0) < self.GIVE_WAY_AFTER_S:
+            return None
+        p = self.progress
+        left = len(prompt) - p[0] if p and p[1] == len(prompt) and p[0] <= p[1] else len(prompt)
         with self.slot_cv:
-            return any(e[0] * 2 <= plen for e in self.wait_lens)
+            needs = [self._read_need(e) for e in self.wait_lens]
+        short = [n for n in needs if n * 2 <= left]
+        return min(short) if short else None
+
+    def _say_give_way(self, prompt, need):
+        p = self.progress
+        at = p[0] if p and p[1] == len(prompt) else 0
+        print(f"[strata] parallel: a prompt read of {len(prompt)} tokens gives way at {at} to a waiting request with "
+              f"~{need} to read (#656)", flush=True)
 
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
         """--batch.  Alone (no slot busy, nobody waiting): the solo path (GEN, with drafts: the fastest stream)
@@ -2371,7 +2407,7 @@ class StrataEngine:
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
         yielded_legs = []    # prompt reads that gave way before producing output
         ok = yield from self._take_control(cancel, len(prompt), new=True,
-                                           prompt=prompt if (COALESCE_PREFILL > 1 and not embeddings) else None)
+                                           prompt=prompt if (COALESCE_PREFILL > 1 and not embeddings) else None, ids=prompt)
         if not ok:
             self._release_preslot(cancel)
             return
@@ -2392,7 +2428,7 @@ class StrataEngine:
         try:
             while True:   # a request in a slot that is left alone goes back to the solo path
                 if not holding:
-                    ok = yield from self._take_control(cancel, len(prompt))
+                    ok = yield from self._take_control(cancel, len(prompt), ids=prompt)
                     if not ok:
                         return
                     holding, born = True, self.gen                  # (the engine it now has the control lines of)
@@ -2437,14 +2473,15 @@ class StrataEngine:
 
                     def give_way():   # at a PP line, and between two far apart (the engine takes it at its next boundary)
                         nonlocal reserved
-                        if (reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
-                                self._shorter_waiting(len(prompt))):
+                        need = None if (reserved is not None or out or embeddings) else self._shorter_waiting(prompt)
+                        if need is not None:
                             with self.slot_cv:          # the slot the part read will wait in
                                 reserved = self.pick_slot(prompt)
                                 if reserved is not None:
                                     self.slot_busy[reserved] = True
                                     self.slot_claims.add(reserved)
                             if reserved is not None:
+                                self._say_give_way(prompt, need)
                                 self._send_for(born, f"BYIELD {reserved}")
                     for x in self._control(cancel, arrived, stop_when=others, on_quiet=give_way,
                                            want_lp=want_lp, lines_q=lines_q):
@@ -2530,7 +2567,7 @@ class StrataEngine:
                             if cancel.is_set():
                                 return
                             if not holding:
-                                ok = yield from self._take_control(cancel, len(prompt))
+                                ok = yield from self._take_control(cancel, len(prompt), ids=prompt)
                                 if not ok:
                                     return
                                 holding, born = True, self.gen
@@ -2543,7 +2580,7 @@ class StrataEngine:
                         holding = False
                         with self.slot_cv:
                             epoch = self.ctl_epoch
-                        ok = yield from self._take_control(cancel, len(prompt), after_epoch=epoch)
+                        ok = yield from self._take_control(cancel, len(prompt), after_epoch=epoch, ids=prompt)
                         if not ok:
                             return
                         if self.gen != born:                    # #4451: the slot it holds was the old engine's
@@ -2584,8 +2621,9 @@ class StrataEngine:
 
                     def ask():        # as give_way above, for the slot this admission reads into
                         nonlocal asked
-                        if (not asked and not embeddings and yields < self.YIELDS_MAX and
-                                self._shorter_waiting(len(prompt))):
+                        need = None if (asked or embeddings) else self._shorter_waiting(prompt)
+                        if need is not None:
+                            self._say_give_way(prompt, need)
                             self._send_for(born, f"BYIELD {slot}")
                             asked = True
 
