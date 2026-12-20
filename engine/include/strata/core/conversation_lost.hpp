@@ -20,7 +20,9 @@ namespace strata::core {
 inline constexpr int64_t kLostStride = 2048;
 
 /// The fingerprint of ids[0..n): marks[k-1] = FNV-1a 64 over the bytes of ids[0 .. k*kLostStride), for every whole stride.
-inline std::vector<uint64_t> conversation_marks(const int32_t* ids, int64_t n) {
+/// Each id is hashed as its low 32 bits, so a prompt's int64 ids and a held conversation's int32 ids give the same marks.
+template <class Id>
+inline std::vector<uint64_t> conversation_marks(const Id* ids, int64_t n) {
     std::vector<uint64_t> m;
     if (ids == nullptr || n < kLostStride) return m;
     m.reserve((size_t) (n / kLostStride));
