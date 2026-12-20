@@ -688,12 +688,15 @@ void put_checkpoint(Out& o, const ConversationCheckpoint& c) {
 }
 
 void put_payload(Out& o, const SavedConversation& s, const std::vector<SessionKvSource>* sources = nullptr,
-                 bool kv_headers_only = false) {
+                 bool kv_headers_only = false, bool omit_checkpoints = false) {
     for (int64_t g : s.geometry) o.i64(g);
     o.i64(s.layer_lo); o.i64(s.layer_hi); o.u64(s.cvec ? 1 : 0);
     put_checkpoint(o, s.live);
-    o.u64(s.checkpoints.size());
-    for (const auto& c : s.checkpoints) put_checkpoint(o, c);
+    if (omit_checkpoints) o.u64(0);   // (each in a checkpoint file of its own: session_checkpoint_write)
+    else {
+        o.u64(s.checkpoints.size());
+        for (const auto& c : s.checkpoints) put_checkpoint(o, c);
+    }
 #ifdef STRATA_WITH_LOOP
     constexpr uint64_t kLoopKeyMagic = 0x4c4f4f504b455931ull;   // "LOOPKEY1"
 #endif
@@ -1106,15 +1109,14 @@ uint64_t session_read_peak_bytes(uint64_t file_bytes) {
 }
 
 namespace {
-bool write_impl(const std::string& path, const SavedConversation& image, const std::vector<SessionKvSource>* sources,
-                const SessionFileIdentity& id, size_t& bytes, std::string& error, const SessionWriteOptions& opt,
-                SessionStatus& st) {
+// A session file around a payload: header (identity, payload size), the payload, its checksum and the end marker, written to a
+// temporary file and published under `path`.  `put` writes the payload; it is called twice (sizing, then writing).
+bool write_core(const std::string& path, const std::function<void(Out&)>& put, const SessionFileIdentity& id, size_t& bytes,
+                std::string& error, const SessionWriteOptions& opt, SessionStatus& st) {
     st = {};
     st.error = SessionError::invalid;   // refusals before any disk access
-    if (has_stage_parts(image)) { error = "session file: layer-split state cannot be saved"; return false; }
-    if (sources && !image.kv.empty()) { error = "session file: K/V given both in the image and as sources"; return false; }
     Out sizing;
-    put_payload(sizing, image, sources, opt.kv_headers_only);
+    put(sizing);
     if (sizing.overflow || sizing.n > UINT64_MAX - kHeader - kTrailer ||
         sizing.n + kHeader + kTrailer > (uint64_t) std::numeric_limits<size_t>::max()) {
         error = "session file: the state is too large for this build";
@@ -1157,7 +1159,7 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
     Out out;
     out.f = &f;
     out.hash = &hash;
-    if (ok) put_payload(out, image, sources, opt.kv_headers_only);
+    if (ok) put(out);
     ok = ok && out.ok && out.n == payload;
     if (ok) {
         const uint64_t ph = hash.digest();
@@ -1180,6 +1182,17 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
     error = "session file: writing " + path + " failed" + (why.empty() ? std::string() : ": " + why);
     if (st.published) error += " (the new file has already replaced the old one; its folder entry may not survive a power loss)";
     return false;   // Publisher removes this call's temporary file, and only that
+}
+
+bool write_impl(const std::string& path, const SavedConversation& image, const std::vector<SessionKvSource>* sources,
+                const SessionFileIdentity& id, size_t& bytes, std::string& error, const SessionWriteOptions& opt,
+                SessionStatus& st) {
+    st = {};
+    st.error = SessionError::invalid;
+    if (has_stage_parts(image)) { error = "session file: layer-split state cannot be saved"; return false; }
+    if (sources && !image.kv.empty()) { error = "session file: K/V given both in the image and as sources"; return false; }
+    return write_core(path, [&](Out& o) { put_payload(o, image, sources, opt.kv_headers_only, opt.omit_checkpoints); }, id,
+                      bytes, error, opt, st);
 }
 
 bool write_guarded(const std::string& path, const SavedConversation& image, const std::vector<SessionKvSource>* sources,
@@ -1253,8 +1266,10 @@ bool session_file_write(const std::string& path, const SavedConversation& image,
 }
 
 namespace {
-bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConversation& image,
-               size_t& bytes, std::string& error, const SessionReadLimits& limits, SessionStatus& st) {
+// Reads a session file around a payload (the header, its identity and size, the payload's checksum and the end marker are
+// checked); `parse` reads the payload.  Its result is kept only when everything checks out (the caller moves it then).
+bool read_core(const std::string& path, const SessionFileIdentity& id, size_t& bytes, std::string& error,
+               const SessionReadLimits& limits, SessionStatus& st, const std::function<bool(In&)>& parse) {
     error.clear();
     st = {};
     st.error = SessionError::invalid;   // every refusal below, unless the step says otherwise
@@ -1304,9 +1319,8 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
             return false;
         }
     }
-    SavedConversation parsed;
     In in{&f, SessionHasher(0), payload, error, limits};
-    if (!get_payload(in, parsed)) { st.error = in.kind; return false; }
+    if (!parse(in)) { st.error = in.kind; return false; }
     if (in.left) { error = "session file: payload has " + std::to_string(in.left) + " unparsed bytes"; return false; }
     uint8_t t[kTrailer];
     if (!f.read(t, kTrailer)) { st.error = f.kind(); error = "session file: trailer read error: " + f.error(); return false; }
@@ -1314,12 +1328,52 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     std::memcpy(&ph, t, 8);
     if (ph != in.hash.digest()) { error = "session file: payload checksum mismatch"; return false; }
     if (std::memcmp(t + 8, kEnd, 8) != 0) { error = "session file: bad end marker"; return false; }
-    image = std::move(parsed);
     bytes = (size_t) size;
     st.error = SessionError::none;
     return true;
 }
+
+bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConversation& image,
+               size_t& bytes, std::string& error, const SessionReadLimits& limits, SessionStatus& st) {
+    SavedConversation parsed;
+    if (!read_core(path, id, bytes, error, limits, st, [&](In& in) { return get_payload(in, parsed); })) return false;
+    image = std::move(parsed);
+    return true;
+}
+
+constexpr uint64_t kCheckpointPayload = 0x31454e4f54504b43ull;   // "CKPTONE1": a checkpoint file's payload starts with it
 } // namespace
+
+bool session_checkpoint_write(const std::string& path, const ConversationCheckpoint& c, const SessionFileIdentity& id,
+                              size_t& bytes, std::string& error, const SessionWriteOptions& options) {
+    if (!c.stage_parts.empty()) { error = "checkpoint file: layer-split state cannot be saved"; return false; }
+    SessionStatus st;
+    try {
+        return write_core(path, [&](Out& o) { o.u64(kCheckpointPayload); put_checkpoint(o, c); }, id, bytes, error, options, st);
+    } catch (const std::bad_alloc&) {
+        error = "checkpoint file: out of memory while writing " + path;
+        return false;
+    }
+}
+
+bool session_checkpoint_read(const std::string& path, const SessionFileIdentity& id, ConversationCheckpoint& c,
+                             size_t& bytes, std::string& error, const SessionReadLimits& limits) {
+    SessionStatus st;
+    ConversationCheckpoint parsed;
+    try {
+        if (!read_core(path, id, bytes, error, limits, st, [&](In& in) {
+                uint64_t magic = 0;
+                if (!in.u64(magic)) return false;
+                if (magic != kCheckpointPayload) return in.fail("not a checkpoint file");
+                return get_checkpoint(in, parsed);
+            })) return false;
+    } catch (const std::bad_alloc&) {
+        error = "checkpoint file: out of memory while reading " + path;
+        return false;
+    }
+    c = std::move(parsed);
+    return true;
+}
 
 bool session_file_read(const std::string& path, const SessionFileIdentity& id, SavedConversation& image,
                        size_t& bytes, std::string& error, const SessionReadLimits& limits, SessionStatus* status) {

@@ -474,13 +474,36 @@ inline bool spill_hash_view(const SpillKvView& v, const SpillKvShape& s, std::ve
     return true;
 }
 
+/// A checkpoint's identity in the SSD tier: two 64-bit hashes (different seeds) of its tokens, pictures and running state - the
+/// bytes its file holds, but its least-recently-used stamp.  Two checkpoints with the same key are the same bytes; an entry that
+/// holds one names the file of the first.
+using SpillCheckpointKey = std::pair<uint64_t, uint64_t>;
+inline SpillCheckpointKey spill_checkpoint_key(const ConversationCheckpoint& c) {
+    SessionHasher a(0x636b70746b657931ull), b(0x636b70746b657932ull);   // "ckptkey1", "ckptkey2"
+    auto put = [&](const void* p, size_t n) {
+        const uint64_t len = n;
+        a.update(&len, 8); b.update(&len, 8);
+        a.update(p, n); b.update(p, n);
+    };
+    put(c.ids.data(), c.ids.size() * sizeof(int32_t));
+    for (const auto& k : c.imgs) { put(&k.start, 8); put(&k.hash, 8); }
+    const uint64_t n_imgs = c.imgs.size();
+    put(&n_imgs, 8);
+    put(c.gdn.data(), c.gdn.size()); put(c.ple.data(), c.ple.size()); put(c.tails.data(), c.tails.size());
+    put(c.dead.data(), c.dead.size()); put(c.block_pos.data(), c.block_pos.size());
+    return {a.digest(), b.digest()};
+}
+
 /// The SSD tier's entries: parked conversations written into this process's namespace (or the stable folder of the model), oldest
 /// first.  An entry is a head file - a session file with the running state, the checkpoints and every K/V layer's header, its K/V
 /// parts empty - and its K/V in blocks (SpillKvShape) held by K/V segment files (conversation_file.hpp), each segment the blocks one
 /// write added.  A conversation that goes on and leaves RAM again writes only the blocks that changed: its K/V starts with the
 /// blocks of an earlier copy, found by their hashes (byte-identical blocks, whatever produced them), and the new entry names that
-/// copy's segments for them.  A segment lives while an entry names it (counted references): an entry dropped, its blocks stay for
-/// the copies that share them.  Before 2026-12-20 every write was the whole conversation: since 12-16 the engine had written 13.4
+/// copy's segments for them.  Its checkpoints likewise: each is a checkpoint file of its own (session_checkpoint_write), found by its
+/// key (spill_checkpoint_key), and a new entry names the files of the ones the tier holds (a conversation keeps its earlier
+/// checkpoints as it goes on: measured 2026-12-20, 6 checkpoints of 63 MiB in a 443 MiB head, 5 of them in the copy before).
+/// A segment or a checkpoint file lives while an entry names it (counted references): an entry dropped, what it shares stays for
+/// the copies that share it.  Before 2026-12-20 every write was the whole conversation: since 12-16 the engine had written 13.4
 /// times the tokens it had read or generated, about 1.3 TB a day at heavy use.  An image whose K/V cannot be cut into blocks, and
 /// the entries a previous engine left (whole session files, `legacy`), are written and read whole.
 /// What stays in RAM per entry is only what matching and reading need: the token ids and picture keys of its live state and of
@@ -493,6 +516,8 @@ class ConversationSpill {
 public:
     /// blocks [first, first + count) of an entry's K/V, read from segment `seg`
     struct KvPiece { uint64_t seg = 0, first = 0, count = 0; };
+    /// one of an entry's checkpoints: the checkpoint file `file` (ck-<file>.state), its key, and its own last-use stamp
+    struct CkptRef { uint64_t file = 0; SpillCheckpointKey key{}; uint64_t used = 0; };
     struct Entry {
         uint64_t serial = 0;
         std::filesystem::path file;                      // its head file (legacy: the whole conversation's session file)
@@ -510,10 +535,12 @@ public:
         SpillKvShape kv;                                 // (not legacy) its K/V's layout and size,
         std::vector<uint64_t> block_hash;                // every block's hash,
         std::vector<KvPiece> pieces;                     // and where the blocks are, in order from block 0
+        std::vector<CkptRef> ckpts;                      // (not legacy, SPM4) its checkpoints' files, in order; empty: in the head
     };
     /// What a put wrote (for the log): bytes, the K/V blocks it has, how many an earlier copy already held (and whose)
     struct PutInfo {
         uint64_t written = 0, blocks = 0, reused = 0, block_cells = 0, base = 0;
+        uint64_t checkpoints = 0, checkpoints_held = 0;   ///< its checkpoints, and how many of them the tier already held
         bool whole = false;   ///< written as one session file (a K/V that cannot be cut into blocks)
     };
 
@@ -526,10 +553,13 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         entries_.clear();
         segs_.clear();
+        ckpts_.clear();
+        ckpt_by_key_.clear();
         budget_ = SpillBudget{cap, 0, 0};
         tick_ = 0;
         next_serial_ = 1;
         next_seg_ = 1;
+        next_ckpt_ = 1;
         if (adopted) *adopted = 0;
         const bool ok = ns_.open(root, error, cleaned, persist ? &persist->model : nullptr);
         if (ok && ns_.persistent()) {
@@ -548,6 +578,7 @@ public:
     size_t size() const { std::lock_guard<std::mutex> lk(mu_); return entries_.size(); }
     uint64_t bytes() const { std::lock_guard<std::mutex> lk(mu_); return budget_.used; }
     size_t segments() const { std::lock_guard<std::mutex> lk(mu_); return segs_.size(); }
+    size_t checkpoint_files() const { std::lock_guard<std::mutex> lk(mu_); return ckpts_.size(); }
     SpillBudget budget() const { std::lock_guard<std::mutex> lk(mu_); return budget_; }
     Entry entry(size_t i) const { std::lock_guard<std::mutex> lk(mu_); return entries_.at(i); }
     /// the entry `serial` (a copy), if it is still listed
@@ -649,6 +680,7 @@ public:
             if (i == SIZE_MAX) { error = "no such SSD entry"; return false; }
             e = entries_[i];
             for (const KvPiece& p : e.pieces) ++segs_.at(p.seg).refs;   // (held while it is read)
+            for (const CkptRef& c : e.ckpts) ++ckpts_.at(c.file).refs;
             keep = ns_.persistent();
             if (keep) {   // kept: a restart finds it again; the next spill that extends it names its blocks
                 entries_[i].used = ++tick_;
@@ -659,6 +691,7 @@ public:
                 std::filesystem::remove(meta_path(e.file), ec);
                 budget_.drop(e.head_bytes);
                 for (const KvPiece& p : e.pieces) unref_locked(p.seg);   // (the reference above keeps them for the read)
+                for (const CkptRef& c : e.ckpts) unref_ckpt_locked(c.file);
                 entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
             }
         }
@@ -674,6 +707,7 @@ public:
         {
             std::lock_guard<std::mutex> lk(mu_);
             for (const KvPiece& p : e.pieces) unref_locked(p.seg);
+            for (const CkptRef& c : e.ckpts) unref_ckpt_locked(c.file);
         }
         if (!keep) {
             std::error_code ec;
@@ -737,6 +771,8 @@ public:
         if (!ns_.persistent()) while (!entries_.empty()) drop_locked(entries_.size() - 1);   // (a stable folder keeps its entries)
         entries_.clear();
         segs_.clear();
+        ckpts_.clear();
+        ckpt_by_key_.clear();
         ns_.close();
     }
 
@@ -745,6 +781,11 @@ private:
         std::filesystem::path file;
         uint64_t bytes = 0;
         uint64_t refs = 0;   ///< the entries that name it, and the reads and writes in flight that use it
+    };
+    struct Ckpt {
+        std::filesystem::path file;
+        uint64_t bytes = 0, refs = 0;   ///< (refs as a segment's)
+        SpillCheckpointKey key{};
     };
     bool enabled_locked() const { return ns_.is_open() && budget_.cap > 0; }
     size_t index_locked(uint64_t serial) const {
@@ -755,6 +796,23 @@ private:
     bool persistent_now() const { std::lock_guard<std::mutex> lk(mu_); return ns_.persistent(); }
     static std::filesystem::path meta_path(std::filesystem::path f) { return f.replace_extension(".meta"); }
     std::filesystem::path seg_path(uint64_t id) const { return ns_.dir() / ("seg-" + std::to_string(id) + ".kv"); }
+    static std::filesystem::path ckpt_file_in(const std::filesystem::path& dir, uint64_t id) {
+        return dir / ("ck-" + std::to_string(id) + ".state");
+    }
+    /// one reference less on checkpoint file `id`; at none the file goes.  The bytes freed.
+    uint64_t unref_ckpt_locked(uint64_t id) {
+        const auto it = ckpts_.find(id);
+        if (it == ckpts_.end()) return 0;
+        if (it->second.refs > 1) { --it->second.refs; return 0; }
+        std::error_code ec;
+        std::filesystem::remove(it->second.file, ec);
+        const uint64_t b = it->second.bytes;
+        budget_.drop(b);
+        const auto k = ckpt_by_key_.find(it->second.key);
+        if (k != ckpt_by_key_.end() && k->second == id) ckpt_by_key_.erase(k);
+        ckpts_.erase(it);
+        return b;
+    }
     /// one reference less on segment `id`; at none its file goes.  The bytes freed.
     uint64_t unref_locked(uint64_t id) {
         const auto it = segs_.find(id);
@@ -802,17 +860,33 @@ private:
         }
         std::vector<uint64_t> hashes;
         if (!spill_hash_view(view, shape, hashes, error)) return false;
+        std::vector<SpillCheckpointKey> keys;   // (its checkpoints' identities: the ones the tier holds are not written again)
+        uint64_t ckpt_all = 0;
+        for (const auto& c : meta.checkpoints) {
+            if (!c.stage_parts.empty()) { error = "a checkpoint holds layer-split state"; return false; }
+            keys.push_back(spill_checkpoint_key(c));
+            ckpt_all += (uint64_t) c.bytes();
+        }
         uint64_t head_est = (uint64_t) meta.bytes();
         if (!sources)
             for (const auto& k : meta.kv) head_est -= std::min<uint64_t>(head_est, (uint64_t) k.bytes());
+        head_est -= std::min<uint64_t>(head_est, ckpt_all);
         head_est += uint64_t(1) << 20;   // (the file's own tables)
 
-        uint64_t serial = 0, seg = 0, base = 0, base_used = 0, reused = 0, need = 0;
+        uint64_t serial = 0, seg = 0, base = 0, base_used = 0, reused = 0, need = 0, ckpt_held = 0;
         std::vector<KvPiece> pieces;
-        std::filesystem::path head, segf;
+        std::vector<CkptRef> refs(meta.checkpoints.size());
+        // each checkpoint: held by the tier (named; this put holds one reference on it), new (this put writes its file), or a
+        // second copy of a new one in this image (dup_of: that one's index; it gets its reference when the file is registered)
+        enum class CkState { held, fresh, dup };
+        std::vector<CkState> ck_state(meta.checkpoints.size(), CkState::fresh);
+        std::vector<size_t> dup_of(meta.checkpoints.size(), SIZE_MAX);
+        std::vector<size_t> to_write;   // the checkpoints whose files this put writes (indexes into meta.checkpoints)
+        std::filesystem::path head, segf, dir;
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (!enabled_locked()) { error = "the SSD tier is off"; return false; }
+            dir = ns_.dir();
             // the earlier copy whose K/V starts with the most of these blocks, byte for byte (by their hashes); ties: the newest
             for (const Entry& e : entries_) {
                 if (e.legacy || e.kv.signature != shape.signature || e.kv.block_cells != shape.block_cells) continue;
@@ -824,10 +898,32 @@ private:
                 }
             }
             for (const KvPiece& p : pieces) ++segs_.at(p.seg).refs;   // (this write's: they become the new entry's)
+            uint64_t ckpt_est = 0;
+            for (size_t i = 0; i < keys.size(); ++i) {
+                refs[i].key = keys[i];
+                refs[i].used = meta.checkpoints[i].used;
+                const auto held = ckpt_by_key_.find(keys[i]);
+                if (held != ckpt_by_key_.end()) {   // the tier holds these bytes: named, not written
+                    refs[i].file = held->second;
+                    ++ckpts_.at(held->second).refs;
+                    ck_state[i] = CkState::held;
+                    ++ckpt_held;
+                    continue;
+                }
+                size_t same = SIZE_MAX;   // (the same checkpoint twice in one image: one file)
+                for (size_t j : to_write) if (keys[j] == keys[i]) { same = j; break; }
+                if (same != SIZE_MAX) { refs[i].file = refs[same].file; ck_state[i] = CkState::dup; dup_of[i] = same; continue; }
+                refs[i].file = next_ckpt_++;
+                to_write.push_back(i);
+                ckpt_est += (uint64_t) meta.checkpoints[i].bytes() + (uint64_t(1) << 16);
+            }
             const uint64_t fresh = shape.bytes_from(reused);
             const uint64_t seg_est = reused < shape.blocks ? fresh + ((uint64_t) view.layers.size() * 5 + 64) * 4096 + (uint64_t(1) << 20) : 0;
-            need = head_est + seg_est;
-            auto unpin = [&] { for (const KvPiece& p : pieces) unref_locked(p.seg); };
+            need = head_est + seg_est + ckpt_est;
+            auto unpin = [&] {
+                for (const KvPiece& p : pieces) unref_locked(p.seg);
+                for (size_t i = 0; i < refs.size(); ++i) if (ck_state[i] == CkState::held) unref_ckpt_locked(refs[i].file);
+            };
             if (need > budget_.cap) { unpin(); error = "larger than the whole SSD tier"; return false; }
             while (!budget_.reserve(need)) {
                 if (entries_.empty()) { unpin(); error = "no room in the SSD tier"; return false; }
@@ -838,8 +934,17 @@ private:
             if (reused < shape.blocks) { seg = next_seg_++; segf = seg_path(seg); }
         }
         size_t seg_bytes = 0, head_bytes = 0;
+        uint64_t ckpt_bytes = 0;
+        std::vector<uint64_t> written_size(meta.checkpoints.size(), 0);
         bool ok = true;
-        if (seg) {
+        for (size_t i : to_write) {   // its checkpoints the tier does not hold, each in a file of its own
+            size_t b = 0;
+            ok = session_checkpoint_write(ckpt_file_in(dir, refs[i].file).string(), meta.checkpoints[i], id, b, error);
+            if (!ok) break;
+            written_size[i] = b;
+            ckpt_bytes += b;
+        }
+        if (ok && seg) {
             KvSegmentTable t;
             t.block_cells = shape.block_cells; t.first_block = reused; t.block_count = shape.blocks - reused; t.signature = shape.signature;
             for (size_t l = 0; l < shape.sizes.size(); ++l)
@@ -853,27 +958,53 @@ private:
         if (ok) {
             SessionWriteOptions o;
             o.kv_headers_only = true;
+            o.omit_checkpoints = true;
             ok = sources ? session_file_write(head.string(), meta, *sources, id, head_bytes, error, o)
                          : session_file_write(head.string(), meta, id, head_bytes, error, o);
         }
         if (!ok) {
             std::error_code ec;
+            for (size_t i : to_write) std::filesystem::remove(ckpt_file_in(dir, refs[i].file), ec);
             if (seg) std::filesystem::remove(segf, ec);
             std::filesystem::remove(head, ec);
         }
         std::lock_guard<std::mutex> lk(mu_);
-        budget_.finish(need, ok ? (uint64_t) head_bytes + seg_bytes : 0);
+        budget_.finish(need, ok ? (uint64_t) head_bytes + seg_bytes + ckpt_bytes : 0);
         if (!ok) {
             for (const KvPiece& p : pieces) unref_locked(p.seg);
+            for (size_t i = 0; i < refs.size(); ++i) if (ck_state[i] == CkState::held) unref_ckpt_locked(refs[i].file);
             return false;
         }
         if (seg) {
             segs_[seg] = Seg{segf, (uint64_t) seg_bytes, 1};
             pieces.push_back({seg, reused, shape.blocks - reused});
         }
+        // register the checkpoint files written (one reference each, for this entry); when another put registered the same
+        // bytes meanwhile, its file is named instead and this one's goes
+        for (size_t i : to_write) {
+            const auto held = ckpt_by_key_.find(refs[i].key);
+            if (held != ckpt_by_key_.end()) {
+                std::error_code ec;
+                std::filesystem::remove(ckpt_file_in(dir, refs[i].file), ec);
+                budget_.drop(written_size[i]);
+                ckpt_bytes -= std::min<uint64_t>(ckpt_bytes, written_size[i]);
+                refs[i].file = held->second;
+                ++ckpts_.at(held->second).refs;
+                continue;
+            }
+            ckpts_[refs[i].file] = Ckpt{ckpt_file_in(dir, refs[i].file), written_size[i], 1, refs[i].key};
+            ckpt_by_key_[refs[i].key] = refs[i].file;
+        }
+        for (size_t i = 0; i < refs.size(); ++i)   // a second copy in this image: the file its first copy ended with, a reference more
+            if (ck_state[i] == CkState::dup) {
+                refs[i].file = refs[dup_of[i]].file;
+                ++ckpts_.at(refs[i].file).refs;
+            }
+        uint64_t ckpt_read = 0;
+        for (const CkptRef& r : refs) ckpt_read += ckpts_.at(r.file).bytes;
         Entry e;
-        e.serial = serial; e.file = head; e.head_bytes = head_bytes; e.bytes = (uint64_t) head_bytes + seg_bytes;
-        e.read_bytes = (uint64_t) head_bytes + shape.kv_bytes(); e.cvec = meta.cvec;
+        e.serial = serial; e.file = head; e.head_bytes = head_bytes; e.bytes = (uint64_t) head_bytes + seg_bytes + ckpt_bytes;
+        e.read_bytes = (uint64_t) head_bytes + shape.kv_bytes() + ckpt_read; e.cvec = meta.cvec;
 #ifdef STRATA_WITH_LOOP
         e.loop_key = meta.loop_key;
 #endif
@@ -882,18 +1013,24 @@ private:
         e.kv = std::move(shape);
         e.block_hash = std::move(hashes);
         e.pieces = std::move(pieces);
+        e.ckpts = std::move(refs);
         if (ns_.persistent() && !meta_write(e, id)) {
             std::error_code ec;
             std::filesystem::remove(head, ec);
             budget_.drop(head_bytes);
             for (const KvPiece& p : e.pieces) unref_locked(p.seg);
+            for (const CkptRef& c : e.ckpts) unref_ckpt_locked(c.file);
             error = "the entry's index file could not be written";
             return false;
         }
         e.used = ++tick_;
-        if (info) *info = {e.bytes, e.kv.blocks, reused, e.kv.block_cells, base, false};
+        if (info) {
+            *info = PutInfo{};
+            info->written = e.bytes; info->blocks = e.kv.blocks; info->reused = reused; info->block_cells = e.kv.block_cells;
+            info->base = base; info->checkpoints = e.ckpts.size(); info->checkpoints_held = ckpt_held;
+        }
         // the same conversation grown: an entry whose tokens are a prefix of this one's is served by this one in full (its
-        // blocks that this one names stay)
+        // blocks and checkpoints that this one names stay)
         for (size_t i = entries_.size(); i-- > 0;)
             if (superseded_by(entries_[i], meta)) drop_noted_locked(i, Dropped::Why::superseded);
         entries_.push_back(std::move(e));
@@ -942,7 +1079,12 @@ private:
             return false;
         }
         e.used = ++tick_;
-        if (info) *info = {e.bytes, 0, 0, 0, 0, true};
+        if (info) {
+            *info = PutInfo{};
+            info->written = e.bytes;
+            info->checkpoints = e.checkpoints.size();
+            info->whole = true;
+        }
         for (size_t i = entries_.size(); i-- > 0;)
             if (superseded_by(entries_[i], image)) drop_noted_locked(i, Dropped::Why::superseded);
         entries_.push_back(std::move(e));
@@ -960,10 +1102,9 @@ private:
     bool read_blocks(const Entry& e, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& image,
                      std::string& error) const {
         const SpillKvShape& s = e.kv;
-        if (limits.admit) {
+        if (limits.admit) {   // (read_bytes: its head, all its K/V and its checkpoint files)
             std::string why;
-            const uint64_t all = e.head_bytes > UINT64_MAX - s.kv_bytes() ? UINT64_MAX : e.head_bytes + s.kv_bytes();
-            if (!limits.admit(session_read_peak_bytes(all), why)) {
+            if (!limits.admit(session_read_peak_bytes(e.read_bytes), why)) {
                 limits.admit_refused = true;
                 error = why;
                 return false;
@@ -975,6 +1116,25 @@ private:
         size_t got = 0;
         if (!session_file_read(e.file.string(), id, img, got, error, head_limits)) return false;
         if (img.kv.size() != s.sizes.size()) { error = "its head and its K/V blocks name different layers"; return false; }
+        if (!e.ckpts.empty()) {   // its checkpoints, each from its file and checked against the tokens the entry names for it
+            if (!img.checkpoints.empty() || e.ckpts.size() != e.checkpoints.size()) {
+                error = "its head and its index disagree on its checkpoints";
+                return false;
+            }
+            img.checkpoints.reserve(e.ckpts.size());
+            for (size_t i = 0; i < e.ckpts.size(); ++i) {
+                ConversationCheckpoint c;
+                size_t b = 0;
+                if (!session_checkpoint_read(ckpt_file_in(e.file.parent_path(), e.ckpts[i].file).string(), id, c, b, error,
+                                             head_limits)) return false;
+                if (c.ids != e.checkpoints[i].ids || c.imgs != e.checkpoints[i].imgs) {
+                    error = "a checkpoint file does not hold the checkpoint its entry names";
+                    return false;
+                }
+                c.used = e.ckpts[i].used;
+                img.checkpoints.push_back(std::move(c));
+            }
+        }
         for (size_t l = 0; l < s.sizes.size(); ++l)
             for (size_t p = 0; p < 5; ++p) {
                 ConversationBuffer& b = spill_detail::kv_part(img.kv[l], p);
@@ -1126,7 +1286,8 @@ private:
     // The index file beside a persistent entry (`conv-N.meta`): what matching and reading need, so a restart adopts the entry
     // without reading its files.  Written after the entry's files are complete, by a temporary name and a rename.  SPM3 (from
     // 2026-12-20): kind (whole file or blocks), the head's size, what writing it took, the tokens, and for blocks the K/V's layout,
-    // every block's hash and the pieces.  SPM1/SPM2 (before): a whole session file; read, never written.
+    // every block's hash and the pieces.  SPM4 (later that day) adds the checkpoint files a block entry names (its head then holds
+    // none); SPM3 is still read (checkpoints in the head).  SPM1/SPM2 (before): a whole session file; read, never written.
     template <class T> static void put_pod(std::string& b, const T& v) { b.append((const char*) &v, sizeof v); }
     static void put_ckpt(std::string& b, const ConversationCheckpoint& c) {
         put_pod(b, (uint64_t) c.ids.size());
@@ -1135,7 +1296,7 @@ private:
         for (const auto& k : c.imgs) { put_pod(b, k.start); put_pod(b, k.hash); }
     }
     static bool meta_write(const Entry& e, const SessionFileIdentity& id) {
-        std::string b = "SPM3";
+        std::string b = "SPM4";
         put_pod(b, id.model); put_pod(b, id.config);
         put_pod(b, (uint8_t) e.cvec);
 #ifdef STRATA_WITH_LOOP
@@ -1157,6 +1318,8 @@ private:
             if (!e.block_hash.empty()) b.append((const char*) e.block_hash.data(), e.block_hash.size() * 8);
             put_pod(b, (uint64_t) e.pieces.size());
             for (const KvPiece& p : e.pieces) { put_pod(b, p.seg); put_pod(b, p.first); put_pod(b, p.count); }
+            put_pod(b, (uint64_t) e.ckpts.size());   // (SPM4)
+            for (const CkptRef& c : e.ckpts) { put_pod(b, c.file); put_pod(b, c.key.first); put_pod(b, c.key.second); put_pod(b, c.used); }
         }
         put_pod(b, session_hash64(b.data(), b.size(), 0x73706d3368617368ull));   // "spm3hash"
         const std::filesystem::path m = meta_path(e.file);
@@ -1191,6 +1354,7 @@ private:
     /// An SPM3 index file: false when it does not read back whole
     static bool get_spm3(const std::string& b, const SessionFileIdentity& id, Entry& e) {
         if (b.size() < 12) return false;
+        const bool v4 = b.compare(0, 4, "SPM4") == 0;
         uint64_t h = 0;
         std::memcpy(&h, b.data() + b.size() - 8, 8);
         if (h != session_hash64(b.data(), b.size() - 8, 0x73706d3368617368ull)) return false;
@@ -1232,6 +1396,16 @@ private:
             if (r.bad || np > s.blocks) return false;
             for (uint64_t i = 0; i < np; ++i) { KvPiece p; p.seg = r.pod<uint64_t>(); p.first = r.pod<uint64_t>(); p.count = r.pod<uint64_t>(); e.pieces.push_back(p); }
             if (r.bad || !chain_whole(e.pieces, s.blocks)) return false;
+            if (v4) {
+                const uint64_t nk = r.pod<uint64_t>();
+                if (r.bad || (nk != 0 && nk != e.checkpoints.size())) return false;
+                for (uint64_t i = 0; i < nk; ++i) {
+                    CkptRef c;
+                    c.file = r.pod<uint64_t>(); c.key.first = r.pod<uint64_t>(); c.key.second = r.pod<uint64_t>(); c.used = r.pod<uint64_t>();
+                    e.ckpts.push_back(c);
+                }
+                if (r.bad) return false;
+            }
             uint64_t blocks = 0;   // the layout is self-consistent: its sizes and units give its block count
             for (size_t l = 0; l < layers; ++l)
                 for (size_t p = 0; p < 5; ++p) {
@@ -1247,7 +1421,7 @@ private:
     /// Lists the entries a previous run left in the stable folder (mu_ held): an entry whose index file reads back, whose identity is
     /// `id` and whose files are there (its head or whole file of the size written, every segment it names, checked) is adopted,
     /// oldest use (the index file's time) first; everything else in the folder - another identity, a half-written or orphaned
-    /// file, a segment no entry names - is deleted.
+    /// file, a segment or a checkpoint file no entry names - is deleted.
     size_t adopt_locked(const SessionFileIdentity& id) {
         namespace fs = std::filesystem;
         struct Found { Entry e; fs::file_time_type t; };
@@ -1284,6 +1458,15 @@ private:
             }
             return s.checked == 1 ? &s : nullptr;
         };
+        // the checkpoint files on the disk (their contents are checked when an entry is read: a bad one fails that read)
+        std::map<uint64_t, std::pair<fs::path, uint64_t>> ck_on_disk;
+        for (const auto& p : all) {
+            uint64_t n = 0;
+            std::error_code e2;
+            if (p.extension() == ".state" && number_of(p, "ck-", n) && fs::is_regular_file(p, e2) && !fs::is_symlink(p, e2))
+                ck_on_disk[n] = {p, (uint64_t) fs::file_size(p, e2)};
+        }
+        std::map<uint64_t, SpillCheckpointKey> ck_key;   // (each file one key, whichever entries name it)
         std::vector<uint64_t> seen;
         for (const auto& p : all) {
             if (p.extension() != ".meta") continue;
@@ -1300,7 +1483,7 @@ private:
                     while ((n = std::fread(buf, 1, sizeof buf, fp)) > 0) { b.append(buf, n); if (b.size() > (size_t(1) << 28)) break; }
                     std::fclose(fp);
                 } else good = false;
-                if (good && b.size() >= 4 && b.compare(0, 4, "SPM3") == 0) {
+                if (good && b.size() >= 4 && (b.compare(0, 4, "SPM3") == 0 || b.compare(0, 4, "SPM4") == 0)) {
                     good = get_spm3(b, id, f.e) && fs::file_size(sess, e2) == f.e.head_bytes && !e2;
                     for (const KvPiece& pc : f.e.pieces) {
                         if (!good) break;
@@ -1308,6 +1491,14 @@ private:
                         good = s && s->table.block_cells == f.e.kv.block_cells && s->table.signature == f.e.kv.signature &&
                                pc.first >= s->table.first_block && pc.first + pc.count <= s->table.first_block + s->table.block_count;
                     }
+                    for (const CkptRef& c : f.e.ckpts) {
+                        if (!good) break;
+                        const auto d = ck_on_disk.find(c.file);
+                        const auto k = ck_key.find(c.file);
+                        good = d != ck_on_disk.end() && d->second.second > 0 && (k == ck_key.end() || k->second == c.key);
+                        if (good) f.e.read_bytes += d->second.second;
+                    }
+                    if (good) for (const CkptRef& c : f.e.ckpts) ck_key[c.file] = c.key;
                 } else if (good) {   // SPM1 / SPM2: a whole session file written before the blocks
                     Rd r{b};
 #ifdef STRATA_WITH_LOOP
@@ -1338,14 +1529,16 @@ private:
             if (good) { seen.push_back(serial); found.push_back(std::move(f)); }
             else { fs::remove(p, e2); fs::remove(sess, e2); }
         }
-        std::map<uint64_t, uint64_t> refs;
+        std::map<uint64_t, uint64_t> refs, ck_refs;
         for (const auto& f : found) for (const KvPiece& pc : f.e.pieces) ++refs[pc.seg];
+        for (const auto& f : found) for (const CkptRef& c : f.e.ckpts) ++ck_refs[c.file];
         for (const auto& p : all) {   // whatever is not an adopted entry's file or a segment one names (a leftover temporary, ...)
             if (p.filename() == ".lock") continue;
             uint64_t n = 0;
             const bool listed = ((p.extension() == ".meta" || p.extension() == ".session") && number_of(p, "conv-", n) &&
                                  std::find(seen.begin(), seen.end(), n) != seen.end()) ||
-                                (p.extension() == ".kv" && number_of(p, "seg-", n) && refs.count(n));
+                                (p.extension() == ".kv" && number_of(p, "seg-", n) && refs.count(n)) ||
+                                (p.extension() == ".state" && number_of(p, "ck-", n) && ck_refs.count(n));
             if (!listed) { std::error_code e2; fs::remove_all(p, e2); }
         }
         for (const auto& r : refs) {
@@ -1353,6 +1546,14 @@ private:
             segs_[r.first] = Seg{s.file, s.bytes, r.second};
             budget_.used += s.bytes;
             if (r.first >= next_seg_) next_seg_ = r.first + 1;
+        }
+        for (const auto& r : ck_refs) {
+            const auto& d = ck_on_disk.at(r.first);
+            const SpillCheckpointKey key = ck_key.at(r.first);
+            ckpts_[r.first] = Ckpt{d.first, d.second, r.second, key};
+            if (!ckpt_by_key_.count(key)) ckpt_by_key_[key] = r.first;
+            budget_.used += d.second;
+            if (r.first >= next_ckpt_) next_ckpt_ = r.first + 1;
         }
         std::sort(found.begin(), found.end(), [](const Found& a, const Found& b) { return a.t != b.t ? a.t < b.t : a.e.serial < b.e.serial; });
         for (auto& f : found) {
@@ -1373,6 +1574,7 @@ private:
         budget_.drop(e.head_bytes);
         uint64_t freed = e.head_bytes;
         for (const KvPiece& p : e.pieces) freed += unref_locked(p.seg);
+        for (const CkptRef& c : e.ckpts) freed += unref_ckpt_locked(c.file);
         entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
         return freed;
     }
@@ -1387,8 +1589,10 @@ private:
     SpillBudget budget_;
     std::vector<Entry> entries_;
     std::map<uint64_t, Seg> segs_;
+    std::map<uint64_t, Ckpt> ckpts_;
+    std::map<SpillCheckpointKey, uint64_t> ckpt_by_key_;
     std::vector<Dropped> dropped_;
-    uint64_t next_serial_ = 1, next_seg_ = 1, tick_ = 0;
+    uint64_t next_serial_ = 1, next_seg_ = 1, next_ckpt_ = 1, tick_ = 0;
     int64_t turn_token_ = -1, idx_block_ = 0;
 };
 

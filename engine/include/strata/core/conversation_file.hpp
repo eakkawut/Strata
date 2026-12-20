@@ -165,6 +165,9 @@ struct SessionWriteOptions {
     // the SSD tier's head file (conversation_spill.hpp): every K/V layer's header is written with its five parts empty -
     // their bytes live in K/V segment files.  A read gives the image with those parts empty.
     bool kv_headers_only = false;
+    // The SSD tier's head files: no checkpoints are written (each is a checkpoint file of its own, shared by the entries that
+    // hold it: session_checkpoint_write)
+    bool omit_checkpoints = false;
 };
 
 // Writes a temporary file beside `path` (a unique hidden name, created exclusively: never an existing file or link;
@@ -259,6 +262,15 @@ bool session_file_read(const std::string& path, const SessionFileIdentity& id, S
 // against the per-block hashes the SSD tier keeps (a read may take a sub-range of a segment, so there is no whole-file
 // payload hash).  Little-endian; the header is a session file's in shape (64 bytes, magic "STRKVSG\1").  Every range
 // starts at a 4096-byte boundary and the file's size is a multiple of 4096 (direct I/O reads of any sub-range).
+/// The SSD tier's checkpoint files (conversation_spill.hpp): one checkpoint - its tokens, pictures and running state - in a
+/// file with a session file's header, identity and checksum, its payload marked as a checkpoint's.  An entry names the
+/// checkpoint files it holds, so a conversation that leaves RAM again writes only its checkpoints the SSD does not hold.
+bool session_checkpoint_write(const std::string& path, const ConversationCheckpoint& c, const SessionFileIdentity& id,
+                              size_t& bytes, std::string& error, const SessionWriteOptions& options = {});
+/// Reads one back under `limits` (its admit is asked for the file, when set); false: `c` is unchanged.
+bool session_checkpoint_read(const std::string& path, const SessionFileIdentity& id, ConversationCheckpoint& c,
+                             size_t& bytes, std::string& error, const SessionReadLimits& limits = {});
+
 struct KvSegmentRange {
     uint32_t layer = 0, part = 0;   ///< K/V layer (the QSA layers, then the draft) and part (k, v, k_scale, v_scale, pooled)
     uint64_t from = 0, n = 0;       ///< bytes [from, from + n) of the part's buffer

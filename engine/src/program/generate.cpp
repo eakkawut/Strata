@@ -15163,7 +15163,11 @@ int main(int argc, char** argv) {
                                              (unsigned long long) i.reused, (unsigned long long) i.base);
             else std::snprintf(b, sizeof b, "wrote %llu MiB: all %llu K/V blocks (no earlier copy holds its start)",
                                (unsigned long long) (i.written >> 20), (unsigned long long) i.blocks);
-            return b;
+            std::string out = b;
+            if (!i.whole && i.checkpoints)   // (a checkpoint the tier holds is named, not written again)
+                out += "; " + std::to_string(i.checkpoints - i.checkpoints_held) + " of its " + std::to_string(i.checkpoints) +
+                       " checkpoints written, " + std::to_string(i.checkpoints_held) + " already on the SSD";
+            return out;
         };
         // Writes one parked conversation to the SSD tier (on either thread, once spill_ready said yes); its SSD serial, 0 when it
         // could not be written.  Never throws.
