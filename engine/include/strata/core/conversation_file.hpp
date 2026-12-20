@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -161,6 +162,9 @@ struct SessionWriteOptions {
     SessionPhase phase;
     // tests: return an errno value to make a step fail ("write", "file_flush", "rename", "dir_flush"), 0 to go on
     std::function<int(const char* step)> fault;
+    // the SSD tier's head file (conversation_spill.hpp): every K/V layer's header is written with its five parts empty -
+    // their bytes live in K/V segment files.  A read gives the image with those parts empty.
+    bool kv_headers_only = false;
 };
 
 // Writes a temporary file beside `path` (a unique hidden name, created exclusively: never an existing file or link;
@@ -246,6 +250,52 @@ uint64_t session_read_peak_bytes(uint64_t file_bytes);
 bool session_file_read(const std::string& path, const SessionFileIdentity& id, SavedConversation& image,
                        size_t& bytes, std::string& error, const SessionReadLimits& limits = {},
                        SessionStatus* status = nullptr);
+
+// ---- K/V segment files: the SSD tier's delta store (conversation_spill.hpp) ----
+// A conversation's K/V cut into blocks of `block_cells` cells (whole pages, whole indexer rows); a segment file holds the
+// blocks [first_block, first_block + block_count) of one conversation: for every K/V layer and part, one contiguous
+// byte range of that part's buffer.  Later copies of the same conversation write only the blocks that changed and refer
+// to the earlier segments for the rest.  The header and the table carry checksums; the bytes are checked by the reader
+// against the per-block hashes the SSD tier keeps (a read may take a sub-range of a segment, so there is no whole-file
+// payload hash).  Little-endian; the header is a session file's in shape (64 bytes, magic "STRKVSG\1").  Every range
+// starts at a 4096-byte boundary and the file's size is a multiple of 4096 (direct I/O reads of any sub-range).
+struct KvSegmentRange {
+    uint32_t layer = 0, part = 0;   ///< K/V layer (the QSA layers, then the draft) and part (k, v, k_scale, v_scale, pooled)
+    uint64_t from = 0, n = 0;       ///< bytes [from, from + n) of the part's buffer
+    uint64_t at = 0;                ///< where they start in the file (set by kv_segment_write)
+};
+struct KvSegmentTable {
+    uint64_t block_cells = 0, first_block = 0, block_count = 0;
+    uint64_t signature = 0;         ///< the K/V layout the blocks were cut from (conversation_spill.hpp spill_kv_shape)
+    std::vector<KvSegmentRange> ranges;
+};
+// `read(layer, part, offset, dst, n)` copies bytes [offset, offset + n) of that part into dst.
+using KvSegmentRead = std::function<bool(size_t layer, size_t part, uint64_t offset, void* dst, size_t n)>;
+// Writes `table`'s ranges (non-empty, at most 4096) as a segment file at `path`, by a temporary name and a rename like a
+// session file (options: the free-space preflight, durability, progress, faults).  Fills each range's `at`; `bytes`
+// is the file's size.  A failure leaves nothing of this call on the disk.
+bool kv_segment_write(const std::string& path, KvSegmentTable& table, const KvSegmentRead& read,
+                      const SessionFileIdentity& id, size_t& bytes, std::string& error,
+                      const SessionWriteOptions& options = {}, SessionStatus* status = nullptr);
+// A segment file opened for reading: open() checks the file (a regular file with one name, never a link), its size,
+// header, identity and table before anything else is read.
+class KvSegmentFile {
+public:
+    KvSegmentFile();
+    ~KvSegmentFile();
+    KvSegmentFile(const KvSegmentFile&) = delete;
+    KvSegmentFile& operator=(const KvSegmentFile&) = delete;
+    bool open(const std::string& path, const SessionFileIdentity& id, std::string& error);
+    const KvSegmentTable& table() const;
+    uint64_t file_bytes() const;
+    // Hands bytes [lo, hi) of (layer, part) to `sink(p, n, offset)`, in order (offset: where p's bytes are in the
+    // part).  False when this segment does not hold them all, or on a read error or a refusal by the sink.
+    bool read(size_t layer, size_t part, uint64_t lo, uint64_t hi,
+              const std::function<bool(const uint8_t* p, size_t n, uint64_t offset)>& sink, std::string& error);
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 
 // The folder the free-space preflight asks about for `path`, by the rules of Windows or of POSIX (exposed so both can
 // be tested anywhere).  Windows: backslashes and a trailing backslash, as GetDiskFreeSpaceExW requires for a UNC

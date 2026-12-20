@@ -15102,6 +15102,7 @@ int main(int argc, char** argv) {
                 } catch (...) {}
             }
             spill.set_turn_token(o.turn_token);   // (older copies of a conversation that went on go first when room is needed)
+            spill.set_idx_block(strata::kernels::qsa_real_shapes().idx_block);   // (the K/V is written in blocks of whole indexer rows)
             if (cap > 0 && !spill.open(root, cap, why, &cleaned, persist_id ? &*persist_id : nullptr, &adopted)) cap = 0;
             if (cap > 0) {
                 std::fprintf(stderr, "strata serve: conversation cache: SSD tier in %s, up to %llu MiB%s%s\n", spill.dir().string().c_str(),
@@ -15149,14 +15150,30 @@ int main(int argc, char** argv) {
             }
             return true;
         };
+        // For the spill lines: what a write took and how much of the K/V an earlier copy already held (its blocks are not written
+        // again: conversation_spill.hpp)
+        auto spill_put_note = [](const strata::core::ConversationSpill::PutInfo& i) -> std::string {
+            char b[256];
+            if (i.whole) std::snprintf(b, sizeof b, "wrote %llu MiB as one file (its K/V cannot be cut into blocks)",
+                                       (unsigned long long) (i.written >> 20));
+            else if (i.reused) std::snprintf(b, sizeof b, "wrote %llu MiB: K/V blocks %llu to %llu of %llu cells each (the first %llu "
+                                                          "are conv-%llu's, unchanged)",
+                                             (unsigned long long) (i.written >> 20), (unsigned long long) i.reused,
+                                             (unsigned long long) i.blocks, (unsigned long long) i.block_cells,
+                                             (unsigned long long) i.reused, (unsigned long long) i.base);
+            else std::snprintf(b, sizeof b, "wrote %llu MiB: all %llu K/V blocks (no earlier copy holds its start)",
+                               (unsigned long long) (i.written >> 20), (unsigned long long) i.blocks);
+            return b;
+        };
         // Writes one parked conversation to the SSD tier (on either thread, once spill_ready said yes); its SSD serial, 0 when it
         // could not be written.  Never throws.
         auto spill_write = [&](const strata::core::SavedConversation& img, const char* why) -> uint64_t {
             try {
                 std::string e;
                 uint64_t serial = 0;
+                strata::core::ConversationSpill::PutInfo info;
                 const auto t0 = Clock::now();
-                const bool ok = spill_id && spill.put(img, *spill_id, e, &serial);
+                const bool ok = spill_id && spill.put(img, *spill_id, e, &serial, &info);
                 const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 for (auto& d : spill.take_dropped()) {   // (said: which conversation left the tier for this write, and why)
                     std::fprintf(stderr, "strata serve: conversation cache: the SSD tier dropped conv-%llu (%zu tokens, %llu MiB): %s\n",
@@ -15167,13 +15184,15 @@ int main(int argc, char** argv) {
                                  std::move(d.marks));
                 }
                 if (ok) {
+                    // (per byte of the conversation, as worth() asks: a spill hashes all of it and writes what an earlier copy
+                    // does not hold, so the bytes written alone would make the disk look slower than a spill is)
                     if (const auto en = spill.find(serial)) {
                         std::lock_guard<std::mutex> lk(spill_cost_mu);
-                        spill_cost.saw_write(en->bytes, ms);
+                        spill_cost.saw_write(en->read_bytes, ms);
                     }
                     std::fprintf(stderr, "strata serve: conversation cache: spilled %zu tokens to the SSD tier (%s) in %.1f ms; "
-                                         "on SSD %zu, %llu MiB\n", img.live.ids.size(), why, ms, spill.size(),
-                                 (unsigned long long) (spill.bytes() >> 20));
+                                         "on SSD %zu, %llu MiB; %s\n", img.live.ids.size(), why, ms, spill.size(),
+                                 (unsigned long long) (spill.bytes() >> 20), spill_put_note(info).c_str());
                 } else {
                     std::fprintf(stderr, "strata serve: conversation cache: could not spill %zu tokens to the SSD tier (%s): %s\n",
                                  img.live.ids.size(), why, e.c_str());
@@ -15303,6 +15322,74 @@ int main(int argc, char** argv) {
             });
         };
         pool_topup();   // the first request's checkpoints find the pool full
+        // A conversation too big for the RAM tier goes straight to the SSD tier (2026-12-20): its K/V is read where it lives into the
+        // tier's files (only the blocks an earlier copy does not hold), so a client that comes back reads it from the SSD instead
+        // of the whole prompt again.  Before, such a conversation (above ~600K tokens with an 8 GiB RAM tier) was not kept at all.
+        // One image only (no layer split), and only when the copies it takes - the running state and the checkpoints, which go
+        // to the file's head - fit beside the floor.  Synchronous on the serve loop: the session must not run until it is written,
+        // and the line says how long it took.  True: written (logged); false: the caller's skip applies.
+        auto park_to_ssd = [&](const ParkSource& src, const strata::core::ConversationView& view, size_t estimate) -> bool {
+            if (!stages.empty() || !spill_id || !spill.enabled()) return false;
+            const auto t0 = Clock::now();
+            std::string why;
+            uint64_t need = uint64_t(64) << 20;   // (the K/V source directory, the write buffers, the small vectors)
+            for (const auto& c : view.checkpoints) need += (uint64_t) c.bytes();
+            {
+                strata::core::ConversationStateSizes z;
+                std::string w;
+                if (!strata::core::conversation_session_sizes(g, src.session, z, w)) {
+                    std::fprintf(stderr, "strata serve: conversation cache: not written to the SSD tier either (%s)\n", w.c_str());
+                    return false;
+                }
+                const uint64_t q = (uint64_t) std::max<int64_t>(src.session.qsa_alloc, 0);
+                need += z.gdn + z.ple + q * ((uint64_t) z.tail + z.dead + z.block_pos);
+            }
+            const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
+            pools_budget.shrink((size_t) -1);   // (the park pools' idle memory goes back before the RAM check)
+            const auto mem = strata::core::sample_host_memory();
+            if (!strata::core::conversation_memory_admit(mem ? std::optional<uint64_t>(mem->available) : std::nullopt, need, floor)) {
+                std::fprintf(stderr, "strata serve: conversation cache: not written to the SSD tier either: its running state and "
+                                     "checkpoints need %llu MiB plus a floor of %lld MiB (%s)\n", (unsigned long long) (need >> 20),
+                             (long long) o.conversation_cache_min_free_mib, ram_note(mem).c_str());
+                return false;
+            }
+            uint64_t serial = 0;
+            strata::core::ConversationSpill::PutInfo info;
+            bool ok = false;
+            try {
+                (void) cudaDeviceSynchronize();   // (the K/V is read from the device: nothing may still write it)
+                strata::core::SavedConversation meta;
+                std::vector<strata::core::SessionKvSource> sources;
+                ok = strata::core::conversation_snapshot_sources(meta, sources, view, src.session, g, src.draft0, why) &&
+                     spill.put_sources(meta, sources, *spill_id, why, &serial, &info);
+            } catch (const std::bad_alloc&) {
+                why = "not enough RAM";
+                ok = false;
+            }
+            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            if (!ok) {
+                std::fprintf(stderr, "strata serve: conversation cache: not written to the SSD tier either (%s) after %.1f ms\n",
+                             why.c_str(), ms);
+                return false;
+            }
+            std::fprintf(stderr, "strata serve: conversation cache: parked %zu tokens%s straight to the SSD tier (its %zu MiB "
+                                 "snapshot is more than the RAM tier holds) in %.1f ms, the session waiting; on SSD %zu, %llu MiB; %s\n",
+                         src.ids.size(), src.what.c_str(), estimate >> 20, ms, spill.size(),
+                         (unsigned long long) (spill.bytes() >> 20), spill_put_note(info).c_str());
+            for (auto& d : spill.take_dropped()) {   // (said: which conversation left the tier for this write, and why)
+                std::fprintf(stderr, "strata serve: conversation cache: the SSD tier dropped conv-%llu (%zu tokens, %llu MiB): %s\n",
+                             (unsigned long long) d.serial, d.tokens, (unsigned long long) (d.bytes >> 20),
+                             strata::core::ConversationSpill::dropped_why(d.why));
+                if (d.why == strata::core::ConversationSpill::Dropped::Why::least_recently_used)
+                    lost.add(wall_now(), (int64_t) d.tokens, "dropped from the SSD tier to make room (the least recently used)",
+                             std::move(d.marks));
+            }
+            if (const auto en = spill.find(serial)) {   // (per byte of the conversation, as spill_write counts it)
+                std::lock_guard<std::mutex> lk(spill_cost_mu);
+                spill_cost.saw_write(en->read_bytes, ms);
+            }
+            return true;
+        };
         auto park_source = [&](const ParkSource& src, size_t held) -> bool {
             // #2049: parking copies the outgoing conversation's running checkpoints and K/V into host memory, which
             // is a silent stretch of the "request" stage; when the OS has paged that memory out it takes minutes.
@@ -15337,16 +15424,9 @@ int main(int argc, char** argv) {
                 if (dropped)
                     std::fprintf(stderr, "strata serve: conversation cache: dropped %zu superseded cop%s of this "
                                  "conversation; parked=%zu\n", dropped, dropped == 1 ? "y" : "ies", conversations.size());
-                // a longer snapshot of the same conversation makes the older ones useless, in RAM and on the SSD tier alike
-                // (never spilled, and a spilled one is deleted with its index file)
-                if (spill.enabled()) {
-#ifdef STRATA_WITH_LOOP
-                    const auto on_ssd = spill.drop_superseded(src.ids, src.imgs, src.cvec, src.loop_key);
-#else
-                    const auto on_ssd = spill.drop_superseded(src.ids, src.imgs, src.cvec);
-#endif
-                    gone.insert(gone.end(), on_ssd.begin(), on_ssd.end());
-                }
+                // (the SSD tier's copies stay: when this longer snapshot leaves RAM, its write names their K/V blocks instead of
+                // writing them again, and drops the copies it serves in full.  Before 2026-12-20 they were deleted here, and every
+                // later spill of a long conversation wrote all of it again - 13.4 times the tokens read or generated)
                 for (const size_t n : gone)
                     std::fprintf(stderr, "strata serve: conversation cache: dropped superseded snapshot %zu tokens (extended by %zu)\n",
                                  n, src.ids.size());
@@ -15439,6 +15519,7 @@ int main(int argc, char** argv) {
             // capacity and directories, and put() charges that same true size -
             // a capped figure would under-evict and overfill the budget.
             if (!conversations.make_room(estimate, held)) {
+                if (park_to_ssd(src, view, estimate)) return true;   // (too big for the RAM tier: straight to the SSD tier)
                 std::fprintf(stderr, "strata serve: conversation cache: skip parking (snapshot %zu MiB exceeds available budget)\n",
                              estimate >> 20);
                 lost.add(wall_now(), src.ids.data(), (int64_t) src.ids.size(),
@@ -21307,7 +21388,8 @@ int main(int argc, char** argv) {
                         if (mi.first > m.first) { m = mi; at = i; }
                     }
                     if (at != SIZE_MAX && m.first > floor_tokens) {
-                        if (done[at].serial != 0) spill.drop_serial(done[at].serial);
+                        // (a persistent tier keeps the copy: a restart finds it, and this conversation's next spill names its blocks)
+                        if (done[at].serial != 0 && !spill.persistent()) spill.drop_serial(done[at].serial);
                         std::fprintf(stderr, "strata serve: conversation cache: took %zu tokens back from the SSD writer, still in "
                                              "RAM, in %.1f ms (this prompt starts with %lld of them)\n",
                                      done[at].item.live.ids.size(),
@@ -21336,7 +21418,7 @@ int main(int argc, char** argv) {
                 if (sp_entry && sp.tokens > std::max({resume, slot_tokens, parked.tokens}) && spill_id) {
                     const auto t0 = Clock::now();
                     const size_t sp_tokens = sp_entry->live.ids.size();
-                    const uint64_t sp_bytes = sp_entry->bytes;
+                    const uint64_t sp_bytes = sp_entry->read_bytes;
                     strata::core::SavedConversation image;
                     std::string why;
                     try {
@@ -21397,9 +21479,12 @@ int main(int argc, char** argv) {
                     if (from_ssd) {
                         std::lock_guard<std::mutex> lk(spill_cost_mu);
                         spill_cost.saw_read(sp_bytes, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+                        const size_t sp_files = sp_entry->legacy ? 1 : 1 + sp_entry->pieces.size();
                         std::fprintf(stderr, "strata serve: conversation cache: read %zu tokens back from the SSD tier in %.1f ms "
-                                             "(this prompt starts with %lld of them); on SSD %zu, %llu MiB\n", sp_tokens,
+                                             "(this prompt starts with %lld of them; %llu MiB from %zu file%s, every K/V block "
+                                             "checked); on SSD %zu, %llu MiB\n", sp_tokens,
                                      std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), (long long) sp.tokens,
+                                     (unsigned long long) (sp_bytes >> 20), sp_files, sp_files == 1 ? "" : "s",
                                      spill.size(), (unsigned long long) (spill.bytes() >> 20));
                         if (sp_lends) ssd_donor.emplace(std::move(image));
                         else incoming.emplace(std::move(image));

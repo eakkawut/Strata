@@ -410,6 +410,7 @@ public:
         while (n) {
             const ssize_t r = ::pread(fd_, p, n, (off_t) offset);
             if (r < 0 && errno == EINTR) continue;
+            if (r < 0 && errno == EINVAL && direct_ && leave_direct()) continue;
             if (r <= 0) { kind_ = r < 0 ? errno_kind(errno) : SessionError::io; error_ = r < 0 ? std::strerror(errno) : "file ends early"; return false; }
             p += r; n -= (size_t) r; offset += (uint64_t) r;
         }
@@ -686,7 +687,8 @@ void put_checkpoint(Out& o, const ConversationCheckpoint& c) {
     o.u64(c.used);
 }
 
-void put_payload(Out& o, const SavedConversation& s, const std::vector<SessionKvSource>* sources = nullptr) {
+void put_payload(Out& o, const SavedConversation& s, const std::vector<SessionKvSource>* sources = nullptr,
+                 bool kv_headers_only = false) {
     for (int64_t g : s.geometry) o.i64(g);
     o.i64(s.layer_lo); o.i64(s.layer_hi); o.u64(s.cvec ? 1 : 0);
     put_checkpoint(o, s.live);
@@ -699,7 +701,10 @@ void put_payload(Out& o, const SavedConversation& s, const std::vector<SessionKv
         o.u64(sources->size());
         for (const auto& k : *sources) {
             put_kv_header(o, k.format, k.cells, k.heads, k.head_dim, k.page_size, k.pooled_rows, k.idx_dim);
-            for (size_t part = 0; part < 5; ++part) o.source(k, part);
+            for (size_t part = 0; part < 5; ++part) {
+                if (kv_headers_only) o.u64(0);   // (the bytes are in the SSD tier's K/V segments)
+                else o.source(k, part);
+            }
         }
 #ifdef STRATA_WITH_LOOP
         if (s.loop_key != 0) { o.u64(kLoopKeyMagic); o.u64(s.loop_key); }
@@ -709,6 +714,7 @@ void put_payload(Out& o, const SavedConversation& s, const std::vector<SessionKv
     o.u64(s.kv.size());
     for (const auto& k : s.kv) {
         put_kv_header(o, k.format, k.cells, k.heads, k.head_dim, k.page_size, k.pooled_rows, k.idx_dim);
+        if (kv_headers_only) { for (int part = 0; part < 5; ++part) o.u64(0); continue; }   // (in the SSD tier's K/V segments)
         o.buffer(k.k); o.buffer(k.v); o.buffer(k.k_scale); o.buffer(k.v_scale); o.buffer(k.pooled);
     }
 #ifdef STRATA_WITH_LOOP
@@ -843,6 +849,7 @@ void SessionHasher::block(const uint8_t* p) {
 }
 
 void SessionHasher::update(const void* data, size_t n) {
+    if (n == 0) return;   // (an empty array may pass a null pointer, which memcpy must not get)
     const uint8_t* p = static_cast<const uint8_t*>(data);
     total_ += n;
     if (npending_) {
@@ -1107,7 +1114,7 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
     if (has_stage_parts(image)) { error = "session file: layer-split state cannot be saved"; return false; }
     if (sources && !image.kv.empty()) { error = "session file: K/V given both in the image and as sources"; return false; }
     Out sizing;
-    put_payload(sizing, image, sources);
+    put_payload(sizing, image, sources, opt.kv_headers_only);
     if (sizing.overflow || sizing.n > UINT64_MAX - kHeader - kTrailer ||
         sizing.n + kHeader + kTrailer > (uint64_t) std::numeric_limits<size_t>::max()) {
         error = "session file: the state is too large for this build";
@@ -1150,7 +1157,7 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
     Out out;
     out.f = &f;
     out.hash = &hash;
-    if (ok) put_payload(out, image, sources);
+    if (ok) put_payload(out, image, sources, opt.kv_headers_only);
     ok = ok && out.ok && out.n == payload;
     if (ok) {
         const uint64_t ph = hash.digest();
@@ -1327,6 +1334,244 @@ bool session_file_read(const std::string& path, const SessionFileIdentity& id, S
     }
     if (status) *status = st;
     return ok;
+}
+
+
+// ---- K/V segment files (the SSD tier's delta store, conversation_spill.hpp) ----
+namespace {
+constexpr char kSegMagic[8] = {'S', 'T', 'R', 'K', 'V', 'S', 'G', '\x01'};
+constexpr uint32_t kSegVersion = 1;
+constexpr uint64_t kSegTableSeed = 0x6b76736567746162ull;   // "kvsegtab"
+constexpr uint64_t kSegTableFixed = 40, kSegRangeBytes = 32;
+constexpr size_t kSegMaxRanges = 4096;
+uint64_t seg_align(uint64_t v) { return (v + kAlign - 1) / kAlign * kAlign; }
+
+// header: magic[8] version:u32 header_size:u32 model:u64 config:u64 table_bytes:u64 file_bytes:u64 reserved:u64
+// header_hash:u64 (session_hash64 of bytes 0..55, seed 0)
+void seg_header_bytes(uint8_t* h, const SessionFileIdentity& id, uint64_t table_bytes, uint64_t file_bytes) {
+    std::memset(h, 0, kHeader);
+    std::memcpy(h, kSegMagic, 8);
+    const uint32_t version = kSegVersion, size = kHeader;
+    std::memcpy(h + 8, &version, 4);
+    std::memcpy(h + 12, &size, 4);
+    std::memcpy(h + 16, &id.model, 8);
+    std::memcpy(h + 24, &id.config, 8);
+    std::memcpy(h + 32, &table_bytes, 8);
+    std::memcpy(h + 40, &file_bytes, 8);
+    const uint64_t hh = session_hash64(h, 56, 0);
+    std::memcpy(h + 56, &hh, 8);
+}
+// table: block_cells first_block block_count signature n_ranges, then n_ranges x (layer:u32 part:u32 from n at), then
+// its hash (session_hash64 of the bytes before it, seed kSegTableSeed)
+std::string seg_table_bytes(const KvSegmentTable& t) {
+    std::string b;
+    auto put = [&b](uint64_t v) { b.append(reinterpret_cast<const char*>(&v), 8); };
+    put(t.block_cells); put(t.first_block); put(t.block_count); put(t.signature); put((uint64_t) t.ranges.size());
+    for (const auto& r : t.ranges) {
+        b.append(reinterpret_cast<const char*>(&r.layer), 4);
+        b.append(reinterpret_cast<const char*>(&r.part), 4);
+        put(r.from); put(r.n); put(r.at);
+    }
+    put(session_hash64(b.data(), b.size(), kSegTableSeed));
+    return b;
+}
+
+bool seg_write_impl(const std::string& path, KvSegmentTable& table, const KvSegmentRead& read, const SessionFileIdentity& id,
+                    size_t& bytes, std::string& error, const SessionWriteOptions& opt, SessionStatus& st) {
+    st = {};
+    st.error = SessionError::invalid;
+    if (table.ranges.empty() || table.ranges.size() > kSegMaxRanges || !read) {
+        error = "K/V segment: no ranges, more than " + std::to_string(kSegMaxRanges) + ", or no reader";
+        return false;
+    }
+    const uint64_t table_bytes = kSegTableFixed + kSegRangeBytes * table.ranges.size() + 8;
+    uint64_t at = seg_align(kHeader + table_bytes);
+    for (auto& r : table.ranges) {
+        if (r.n == 0 || r.part >= 5) { error = "K/V segment: an empty range or an invalid part"; return false; }
+        if (r.n > (UINT64_MAX >> 2) || at > (UINT64_MAX >> 2)) { error = "K/V segment: too large for this build"; return false; }
+        r.at = at;
+        at = seg_align(at + r.n);
+    }
+    const uint64_t total = at;
+    if (total > (uint64_t) std::numeric_limits<size_t>::max()) { error = "K/V segment: too large for this build"; return false; }
+    const std::string tb = seg_table_bytes(table);
+    st.error = SessionError::io;
+    if (opt.min_free_bytes) {
+        uint64_t avail = 0;
+        if (!free_space(path, avail)) { error = "K/V segment: cannot read the free disk space for " + path; return false; }
+        if (avail < total || avail - total < opt.min_free_bytes) {
+            st.error = SessionError::storage;
+            error = "K/V segment: not enough disk space (" + std::to_string(total >> 20) + " MiB plus a reserve of " +
+                    std::to_string(opt.min_free_bytes >> 20) + " MiB needed, " + std::to_string(avail >> 20) + " MiB free)";
+            return false;
+        }
+    }
+    Publisher pub;
+    if (!pub.open(path, error)) { st.error = pub.kind(); return false; }
+    RawFile raw;
+    if (!pub.create_temp(raw, error)) {
+        st.error = raw.kind();
+        error = "K/V segment: cannot create a temporary file beside " + path + ": " + error;
+        return false;
+    }
+    FileSink f(raw);
+    if (!f.ok()) { st.error = SessionError::memory; error = "K/V segment: " + f.error(); return false; }
+    if (opt.progress) f.progress.emplace(opt.progress);
+    f.phase = opt.phase;
+    f.expected = total;
+    if (f.progress) (*f.progress)(0, total);
+    const std::function<int(const char*)>* fault = opt.fault ? &opt.fault : nullptr;
+    f.write_fault = injected(fault, "write");
+    f.flush_fault = injected(fault, "file_flush");
+    static const uint8_t zeros[kAlign] = {};
+    uint64_t pos = 0;
+    auto put = [&](const void* p, size_t n) { pos += n; return f.write(p, n); };
+    auto pad_to = [&](uint64_t to) {
+        while (pos < to) {
+            const size_t c = (size_t) std::min<uint64_t>(to - pos, kAlign);
+            if (!put(zeros, c)) return false;
+        }
+        return true;
+    };
+    uint8_t h[kHeader];
+    seg_header_bytes(h, id, table_bytes, total);
+    bool ok = put(h, kHeader) && put(tb.data(), tb.size());
+    bool read_failed = false;
+    for (const auto& r : table.ranges) {
+        if (!ok) break;
+        ok = pad_to(r.at);
+        for (uint64_t k = 0; ok && k < r.n;) {
+            size_t room = 0;
+            uint8_t* d = f.span(room);
+            const size_t c = (size_t) std::min<uint64_t>(room, r.n - k);
+            if (!read(r.layer, r.part, r.from + k, d, c)) { ok = false; read_failed = true; break; }
+            pos += c;
+            k += c;
+            ok = f.commit(c);
+        }
+    }
+    ok = ok && pad_to(total) && pos == total;
+    ok = f.finish(opt.durable) && ok;   // (the size is a multiple of the alignment: nothing is cut back)
+    std::string why;
+    if (!ok) {
+        why = read_failed ? std::string("K/V source read") : f.error();
+        st.error = read_failed ? SessionError::io : f.kind();
+    } else {
+        if (opt.phase) opt.phase("publish", total);
+        if (pub.publish(why, opt.durable, st, fault)) {
+            st.error = SessionError::none;
+            bytes = (size_t) total;
+            return true;
+        }
+    }
+    error = "K/V segment: writing " + path + " failed" + (why.empty() ? std::string() : ": " + why);
+    return false;   // Publisher removes this call's temporary file, and only that
+}
+} // namespace
+
+bool kv_segment_write(const std::string& path, KvSegmentTable& table, const KvSegmentRead& read,
+                      const SessionFileIdentity& id, size_t& bytes, std::string& error,
+                      const SessionWriteOptions& options, SessionStatus* status) {
+    SessionStatus st;
+    bool ok = false;
+    try {
+        ok = seg_write_impl(path, table, read, id, bytes, error, options, st);
+    } catch (const std::bad_alloc&) {
+        error = "K/V segment: out of memory while writing " + path;
+        st.error = SessionError::memory;
+        ok = false;
+    }
+    if (status) *status = st;
+    return ok;
+}
+
+struct KvSegmentFile::Impl {
+    RawFile raw;
+    uint64_t size = 0;
+    KvSegmentTable table;
+    Aligned buf;
+};
+KvSegmentFile::KvSegmentFile() : impl_(std::make_unique<Impl>()) {}
+KvSegmentFile::~KvSegmentFile() = default;
+const KvSegmentTable& KvSegmentFile::table() const { return impl_->table; }
+uint64_t KvSegmentFile::file_bytes() const { return impl_->size; }
+
+bool KvSegmentFile::open(const std::string& path, const SessionFileIdentity& id, std::string& error) {
+    Impl& m = *impl_;
+    m.table = {};
+    auto fail = [&](const std::string& why) { error = "K/V segment " + path + ": " + why; return false; };
+    if (!m.raw.open_session(path, m.size)) return fail(m.raw.error());
+    if (m.size < kAlign || m.size % kAlign) return fail("size " + std::to_string(m.size) + " is not a whole number of blocks");
+    m.buf = aligned_block();
+    if (!m.buf) return fail("out of memory for the read buffer");
+    // the header first (one aligned block), then the table it announces - never more (a restart opens every segment)
+    if (!m.raw.read_at(0, m.buf.get(), kAlign)) return fail("header read error: " + m.raw.error());
+    const uint8_t* h = m.buf.get();
+    uint32_t version = 0, hsize = 0;
+    uint64_t model = 0, config = 0, table_bytes = 0, file_bytes = 0, r0 = 0, hh = 0;
+    std::memcpy(&version, h + 8, 4); std::memcpy(&hsize, h + 12, 4);
+    std::memcpy(&model, h + 16, 8); std::memcpy(&config, h + 24, 8); std::memcpy(&table_bytes, h + 32, 8);
+    std::memcpy(&file_bytes, h + 40, 8); std::memcpy(&r0, h + 48, 8); std::memcpy(&hh, h + 56, 8);
+    if (std::memcmp(h, kSegMagic, 8) != 0) return fail("not a Strata K/V segment (magic)");
+    if (hh != session_hash64(h, 56, 0)) return fail("header checksum mismatch");
+    if (version != kSegVersion || hsize != kHeader || r0) return fail("unsupported version or invalid header fields");
+    if (model != id.model || config != id.config) return fail("written with another model or engine configuration");
+    if (file_bytes != m.size) return fail("its size does not match the header");
+    if (table_bytes < kSegTableFixed + 8 || (table_bytes - kSegTableFixed - 8) % kSegRangeBytes ||
+        (table_bytes - kSegTableFixed - 8) / kSegRangeBytes > kSegMaxRanges || seg_align(kHeader + table_bytes) > m.size)
+        return fail("invalid table size");
+    const size_t first = (size_t) seg_align(kHeader + table_bytes);   // (at most 132 KiB: within the read buffer)
+    if (first > kAlign && !m.raw.read_at(0, m.buf.get(), first)) return fail("table read error: " + m.raw.error());
+    const uint8_t* t = h + kHeader;
+    uint64_t th = 0;
+    std::memcpy(&th, t + table_bytes - 8, 8);
+    if (th != session_hash64(t, (size_t) table_bytes - 8, kSegTableSeed)) return fail("table checksum mismatch");
+    auto u64 = [&t](size_t at) { uint64_t v = 0; std::memcpy(&v, t + at, 8); return v; };
+    KvSegmentTable tb;
+    tb.block_cells = u64(0); tb.first_block = u64(8); tb.block_count = u64(16); tb.signature = u64(24);
+    const uint64_t n = u64(32);
+    if (n != (table_bytes - kSegTableFixed - 8) / kSegRangeBytes || n == 0) return fail("invalid range count");
+    uint64_t next = seg_align(kHeader + table_bytes);
+    tb.ranges.resize((size_t) n);
+    for (size_t i = 0; i < n; ++i) {
+        KvSegmentRange& r = tb.ranges[i];
+        const size_t at = (size_t) (kSegTableFixed + kSegRangeBytes * i);
+        std::memcpy(&r.layer, t + at, 4); std::memcpy(&r.part, t + at + 4, 4);
+        r.from = u64(at + 8); r.n = u64(at + 16); r.at = u64(at + 24);
+        if (r.part >= 5 || r.n == 0 || r.at % kAlign || r.at < next || r.at > m.size || r.n > m.size - r.at ||
+            r.from > UINT64_MAX - r.n)
+            return fail("invalid range " + std::to_string(i));
+        next = seg_align(r.at + r.n);
+    }
+    m.table = std::move(tb);
+    return true;
+}
+
+bool KvSegmentFile::read(size_t layer, size_t part, uint64_t lo, uint64_t hi,
+                         const std::function<bool(const uint8_t*, size_t, uint64_t)>& sink, std::string& error) {
+    Impl& m = *impl_;
+    if (!m.buf) { error = "K/V segment: not open"; return false; }
+    if (hi <= lo) return true;
+    const KvSegmentRange* r = nullptr;
+    for (const auto& c : m.table.ranges)
+        if (c.layer == layer && c.part == part && c.from <= lo && hi <= c.from + c.n) { r = &c; break; }
+    if (!r) {
+        error = "K/V segment: it does not hold bytes " + std::to_string(lo) + ".." + std::to_string(hi) + " of layer " +
+                std::to_string(layer) + " part " + std::to_string(part);
+        return false;
+    }
+    uint64_t s = r->at + (lo - r->from), out = lo;
+    const uint64_t e = r->at + (hi - r->from);
+    while (s < e) {
+        const uint64_t a0 = s / kAlign * kAlign;
+        const uint64_t a1 = std::min<uint64_t>(seg_align(e), a0 + kBlock);
+        if (!m.raw.read_at(a0, m.buf.get(), (size_t) (a1 - a0))) { error = "K/V segment: read error: " + m.raw.error(); return false; }
+        const size_t c = (size_t) (std::min(a1, e) - s);
+        if (!sink(m.buf.get() + (s - a0), c, out)) { error = "K/V segment: the bytes read could not be stored"; return false; }
+        s += c;
+        out += c;
+    }
+    return true;
 }
 
 } // namespace strata::core
