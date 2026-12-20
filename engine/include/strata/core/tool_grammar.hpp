@@ -273,6 +273,61 @@ inline int64_t tool_grammar_mask(const ToolGrammarState& s, const ToolGrammarVoc
     return n;
 }
 
+/// For the log: a token as text, quoted and escaped (at most 40 bytes of it); a marker by its name.
+inline std::string tool_grammar_token_text(int32_t tok, const ToolGrammarVocab& v) {
+    if (tok >= 0 && tok == v.call_open) return "<tool_call>";
+    if (tok >= 0 && tok == v.call_close) return "</tool_call>";
+    if (tok < 0 || (size_t) tok >= v.bytes.size() || (size_t) tok >= v.text.size() || v.text[(size_t) tok] == 0)
+        return "a special token";
+    const std::string& b = v.bytes[(size_t) tok];
+    std::string out = "\"";
+    const size_t n = b.size() < 40 ? b.size() : 40;
+    for (size_t i = 0; i < n; ++i) {
+        const unsigned char c = (unsigned char) b[i];
+        if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (c == '"' || c == '\\') { out += '\\'; out += (char) c; }
+        else if (c < 0x20 || c == 0x7f) {
+            char h[8];
+            std::snprintf(h, sizeof h, "\\x%02x", c);
+            out += h;
+        } else out += (char) c;   // (UTF-8 as it is)
+    }
+    out += n < b.size() ? "\"..." : "\"";
+    return out;
+}
+
+/// For the log: where a state is in a call - the part being written, the tool, the parameter, the parameters written
+/// so far and the required ones still missing.
+inline std::string tool_grammar_where(const ToolGrammarState& s, const ToolGrammarSpec& sp) {
+    using M = ToolGrammarMode;
+    static const char* const kMode[] = {"out", "open", "name", "between", "parameter name", "value", "close"};
+    std::string w = (unsigned) s.mode < 7 ? kMode[(unsigned) s.mode] : "?";
+    w += " of a call";
+    auto cut = [](const std::string& x, uint32_t len) { return x.substr(0, len < x.size() ? len : x.size()); };
+    if (s.mode == M::Name && s.cand >= 0 && (size_t) s.cand < sp.names.size())
+        w += ": the tool's name so far \"" + cut(sp.names[(size_t) s.cand], s.len) + "\"";
+    if (s.tool < 0 || (size_t) s.tool >= sp.tools.size()) return w;
+    const ToolGrammarSpec::Tool& t = sp.tools[(size_t) s.tool];
+    w += ": tool " + t.name;
+    const bool named = !t.free && s.cand >= 0 && (size_t) s.cand < t.params.size();
+    if (s.mode == M::PName && named) w += ", the parameter's name so far \"" + cut(t.params[(size_t) s.cand], s.len) + "\"";
+    if (s.mode == M::Value && named) w += ", parameter " + t.params[(size_t) s.cand];
+    std::string written, missing;
+    for (size_t j = 0; j < t.params.size() && j < 64; ++j) {
+        const bool used = (s.used >> j) & 1, req = (t.required >> j) & 1;
+        std::string& to = used ? written : missing;
+        if (!used && !req) continue;
+        if (to.size() > 160) continue;
+        if (!to.empty()) to += ",";
+        to += t.params[j];
+    }
+    w += "; written " + (written.empty() ? std::string("none") : written);
+    if (!missing.empty()) w += "; required still " + missing;
+    return w;
+}
+
 /// What a reply has written, kept from window to window by the serve loop.
 struct ToolGrammarTrack {
     bool started = false;

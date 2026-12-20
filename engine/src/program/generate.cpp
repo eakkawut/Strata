@@ -59,6 +59,7 @@
 #include "strata/core/session_save_reclaim.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/conversation_spill.hpp"
+#include "strata/core/log_line.hpp"
 #include "strata/core/park_pool_policy.hpp"
 #include "strata/core/auto_cache.hpp"
 #include "strata/core/ple_residency.hpp"
@@ -1840,6 +1841,56 @@ struct GpuStage {
 static std::string ram_note(const std::optional<strata::core::HostMemoryReading>& mem) {
     if (!mem) return "RAM telemetry unavailable";
     return std::to_string(mem->available >> 20) + " MiB available, source " + strata::core::memory_source_name(mem->source);
+}
+
+// For the log when RAM runs short: this process's resident and swapped memory, the swap in use and the largest other
+// processes on the host - what holds the memory besides what the engine itself counts (Linux; "" elsewhere).  It reads
+// /proc once per call: called only on such an event, never per request.
+static std::string process_memory_note() {
+#if defined(__linux__)
+    auto kib = [](const std::string& text, const char* key) -> long long {
+        const size_t at = text.find(key);
+        return at == std::string::npos ? -1 : std::atoll(text.c_str() + at + std::strlen(key));
+    };
+    auto slurp = [](const std::string& path) {
+        std::ifstream f(path);
+        std::stringstream ss;
+        ss << f.rdbuf();
+        return ss.str();
+    };
+    const std::string self = slurp("/proc/self/status");
+    const std::string mi = slurp("/proc/meminfo");
+    const long long swap_total = kib(mi, "SwapTotal:"), swap_free = kib(mi, "SwapFree:");
+    char buf[320];
+    std::snprintf(buf, sizeof buf, "this process: resident %lld MiB (anonymous %lld, files %lld), swapped out %lld MiB; host swap used %lld MiB",
+                  kib(self, "VmRSS:") >> 10, kib(self, "RssAnon:") >> 10, kib(self, "RssFile:") >> 10, kib(self, "VmSwap:") >> 10,
+                  swap_total >= 0 && swap_free >= 0 ? (swap_total - swap_free) >> 10 : -1LL);
+    std::string out = buf;
+    // the three largest other processes by resident memory
+    std::vector<std::pair<long long, std::string>> top;
+    const std::string me = std::to_string((long long) getpid());
+    std::error_code ec;
+    for (const auto& d : std::filesystem::directory_iterator("/proc", ec)) {
+        const std::string pid = d.path().filename().string();
+        if (pid.empty() || pid.find_first_not_of("0123456789") != std::string::npos || pid == me) continue;
+        const std::string st = slurp("/proc/" + pid + "/status");
+        const long long rss = kib(st, "VmRSS:");
+        if (rss <= 0) continue;
+        std::string name = "?";
+        const size_t at = st.find("Name:");
+        if (at != std::string::npos) {
+            size_t b = st.find_first_not_of(" \t", at + 5), e = st.find('\n', at);
+            if (b != std::string::npos && e != std::string::npos && e > b) name = st.substr(b, e - b);
+        }
+        top.emplace_back(rss, name + " (" + pid + ")");
+    }
+    std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (size_t i = 0; i < top.size() && i < 3; ++i)
+        out += (i == 0 ? "; the largest others: " : ", ") + top[i].second + " " + std::to_string(top[i].first >> 10) + " MiB";
+    return out;
+#else
+    return "";
+#endif
 }
 
 // ---- issue #31: what the watchdog prints before it stops a stalled engine
@@ -3853,6 +3904,8 @@ int main(int argc, char** argv) {
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    // the log's lines say when they were written and for which request (core/log_line.hpp); still unbuffered
+    strata::core::install_log_line_head();
     // A requested pipelined MTP window needs deferred commits. Keep an explicit
     // self-commit choice, but prevent architecture defaults from silently overriding the request.
     if (strata::program::batch_groups::disable_default_self_commit(std::getenv("STRATA_PIPED_MTP"), std::getenv("STRATA_BATCH_SELF_COMMIT"))) {
@@ -15007,6 +15060,9 @@ int main(int argc, char** argv) {
         // serve only (a layer split's stage images are not written).  The file format, its identity and its read limits are the
         // session SAVE / RESTORE's.
         strata::core::ConversationSpill spill;
+        // the conversations the cache let go of (not parked, evicted without an SSD copy, dropped from the SSD tier): a prompt read
+        // again in large part says whether it continues one of them, when it went and why (core/conversation_lost.hpp)
+        strata::core::LostConversations lost;
         std::optional<strata::core::SessionFileIdentity> spill_id;
         strata::core::SpillCost spill_cost;   // only conversations whose re-read costs more than the disk round trip go there
         if (conversations.enabled() && stages.empty() && o.conversation_spill_mib != 0) {
@@ -15102,10 +15158,14 @@ int main(int argc, char** argv) {
                 const auto t0 = Clock::now();
                 const bool ok = spill_id && spill.put(img, *spill_id, e, &serial);
                 const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-                for (const auto& d : spill.take_dropped())   // (said: which conversation left the tier for this write, and why)
+                for (auto& d : spill.take_dropped()) {   // (said: which conversation left the tier for this write, and why)
                     std::fprintf(stderr, "strata serve: conversation cache: the SSD tier dropped conv-%llu (%zu tokens, %llu MiB): %s\n",
                                  (unsigned long long) d.serial, d.tokens, (unsigned long long) (d.bytes >> 20),
                                  strata::core::ConversationSpill::dropped_why(d.why));
+                    if (d.why == strata::core::ConversationSpill::Dropped::Why::least_recently_used)
+                        lost.add(wall_now(), (int64_t) d.tokens, "dropped from the SSD tier to make room (the least recently used)",
+                                 std::move(d.marks));
+                }
                 if (ok) {
                     if (const auto en = spill.find(serial)) {
                         std::lock_guard<std::mutex> lk(spill_cost_mu);
@@ -15117,6 +15177,8 @@ int main(int argc, char** argv) {
                 } else {
                     std::fprintf(stderr, "strata serve: conversation cache: could not spill %zu tokens to the SSD tier (%s): %s\n",
                                  img.live.ids.size(), why, e.c_str());
+                    lost.add(wall_now(), img.live.ids.data(), (int64_t) img.live.ids.size(),
+                             std::string("its SSD write failed (") + why + "): " + e);
                 }
                 return ok ? serial : 0;
             } catch (...) {
@@ -15138,6 +15200,7 @@ int main(int argc, char** argv) {
                                  [] { strata::core::spill_detail::lower_thread_priority(); });   // (it gives way to the serve loop)
             conversations.set_evict_sink([&](strata::core::SavedConversation&& v) {
                 if (spill_ready(v, "evicted from RAM")) spill_writer->push(std::move(v));
+                else lost.add(wall_now(), v.live.ids.data(), (int64_t) v.live.ids.size(), "evicted from RAM, not written to the SSD tier");
             });
         }
         // the writer's written images, freed here (they are on the SSD tier); the bytes freed
@@ -15146,6 +15209,20 @@ int main(int argc, char** argv) {
             size_t n = 0;
             for (auto& d : spill_writer->take_done()) n += d.item.bytes();
             return n;
+        };
+        // When RAM is short (a conversation not parked, an SSD read refused): what holds it - what the engine counts of its own
+        // (the RAM tier, the SSD writer's images, the idle checkpoints) and what the host says (this process, swap, the others)
+        auto ram_use_say = [&](const char* when) {
+            const auto mem = strata::core::sample_host_memory();
+            size_t vf_b = 0, vt_b = 0;
+            if (cudaMemGetInfo(&vf_b, &vt_b) != cudaSuccess) { (void) cudaGetLastError(); vf_b = vt_b = 0; }
+            size_t writer_b = 0;
+            if (spill_writer) spill_writer->for_each_held([&](const strata::core::SavedConversation& c) { writer_b += c.bytes(); });
+            std::fprintf(stderr, "strata serve: RAM use when %s: host available %lld MiB, CUDA0 free %llu of %llu MiB; the RAM tier %zu "
+                                 "conversation%s, %zu MiB; the SSD writer holds %zu MiB; idle checkpoints %zu MiB; %s\n", when,
+                         mem ? (long long) (mem->available >> 20) : -1LL, (unsigned long long) (vf_b >> 20),
+                         (unsigned long long) (vt_b >> 20), conversations.size(), conversations.size() == 1 ? "" : "s",
+                         conversations.bytes() >> 20, writer_b >> 20, ckpt_pool.idle_bytes() >> 20, process_memory_note().c_str());
         };
         // #879: nothing parked is kept - the SSD tier's entries and what the writer holds (queued ones unwritten, the one in
         // flight once written).  How many conversations went.
@@ -15343,6 +15420,7 @@ int main(int argc, char** argv) {
             size_t estimate = 0;
             if (!strata::core::conversation_snapshot_bytes(view, src.session, g, draft0, estimate, err)) {
                 std::fprintf(stderr, "strata serve: conversation cache: skip parking (%s)\n", err.c_str());
+                lost.add(wall_now(), src.ids.data(), (int64_t) src.ids.size(), "not parked (" + err + ")");
                 err.clear(); // A recoverable miss must not poison the batched draft prefill's error channel.
                 return true;
             }
@@ -15363,6 +15441,8 @@ int main(int argc, char** argv) {
             if (!conversations.make_room(estimate, held)) {
                 std::fprintf(stderr, "strata serve: conversation cache: skip parking (snapshot %zu MiB exceeds available budget)\n",
                              estimate >> 20);
+                lost.add(wall_now(), src.ids.data(), (int64_t) src.ids.size(),
+                         "not parked: its " + std::to_string(estimate >> 20) + " MiB snapshot is more than the RAM tier's budget");
                 return true;
             }
             const auto t0 = Clock::now();
@@ -15432,6 +15512,10 @@ int main(int argc, char** argv) {
                                  evicted, conversations.size(),
                                  no_progress ? "; the last eviction gave no memory back, so the rest stay parked" : "",
                                  cannot_help_note.c_str());
+                    ram_use_say("a conversation was not parked");
+                    lost.add(wall_now(), src.ids.data(), (int64_t) src.ids.size(),
+                             "not parked: RAM short (" + std::to_string(additional >> 20) + " MiB needed plus the floor, " +
+                             ram_note(mem) + ")");
                     return true;
                 }
                 if (evicted)
@@ -17918,14 +18002,41 @@ int main(int argc, char** argv) {
             bool rd_ck_due = false;        ///< its read is at rd_ck: the checkpoint is taken once nothing is in flight
             Clock::time_point rd_t0;
             double rd_ms = 0.0;
+            // how busy the slots were while it ran: busy_mark()'s integral and time when it was admitted (its end line
+            // says the average number of busy slots over its run, itself included)
+            double busy_at = 0.0;
+            Clock::time_point busy_t0;
         };
         std::vector<BSlot> bs((size_t) std::max(o.batch, 0));
+        // The time integral of the number of active slots (slot-seconds), marked when a slot is admitted and when one ends:
+        // the active set changes only there, so between two marks the count is constant.
+        double busy_integral = 0.0;
+        int busy_now = 0;
+        Clock::time_point busy_t = Clock::now();
+        auto busy_mark = [&]() {
+            const Clock::time_point now = Clock::now();
+            busy_integral += busy_now * std::chrono::duration<double>(now - busy_t).count();
+            busy_t = now;
+            busy_now = 0;
+            for (const BSlot& x : bs) busy_now += x.active ? 1 : 0;
+        };
+        auto busy_admitted = [&](BSlot& sl) {   // after sl.active = true
+            busy_mark();
+            sl.busy_at = busy_integral;
+            sl.busy_t0 = busy_t;
+        };
         // said beside every BDONE: when a slot's reply ended and what it was (the admission's own line has only its read)
+        // (every caller marks the slot inactive right after it: the busy count leaves it out from here)
         auto slot_ended_say = [&](int b, const BSlot& sl, const char* fin, double ms) {
+            busy_mark();
+            const double span = std::chrono::duration<double>(busy_t - sl.busy_t0).count();
+            const double busy = span > 0 ? (busy_integral - sl.busy_at) / span : 1.0;
+            busy_now = std::max(0, busy_now - (sl.active ? 1 : 0));
+            const strata::core::LogRequestScope scope(strata::core::log_slot_request(b));
             std::fprintf(stderr, "strata batch: slot %d ended at %s: %lld tokens in %.0f ms (%.1f tok/s), %s; drafts accepted "
-                                 "%lld of %lld; it holds %zu tokens\n", b, wall_now().c_str(), (long long) sl.produced, ms,
-                         ms > 0 ? 1000.0 * (double) sl.produced / ms : 0.0, fin, (long long) sl.drafts_acc,
-                         (long long) sl.drafts_off, sl.ids.size());
+                                 "%lld of %lld; it holds %zu tokens; %.1f of the %zu slots were busy on average while it ran\n",
+                         b, wall_now().c_str(), (long long) sl.produced, ms, ms > 0 ? 1000.0 * (double) sl.produced / ms : 0.0,
+                         fin, (long long) sl.drafts_acc, (long long) sl.drafts_off, sl.ids.size(), busy, bs.size());
         };
         uint64_t next_batch_gen = 1;
         // STRATA_BATCH_DF2_DEFER=0: every round drafts for every slot, spare rows or not (the first measurement's behaviour, for the A/B)
@@ -20383,6 +20494,7 @@ int main(int argc, char** argv) {
             long long req_pen_from = -1;   // pen_from=N: this request continues one that began at token N (the last token of the original prompt): the penalty window starts there
             std::string req_bias_text;
             std::string req_tg_text;   // tg=<hex>: the request's tools for the tool-call grammar (core/tool_grammar.hpp)
+            std::string req_rid;       // rid=<id>: the server's id of this request, which the log's lines name (core/log_line.hpp)
             bool req_bias_present = false;
             bool req_standing_off = false;   // standing_bias=0: this request runs without the server's standing bias
             int req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
@@ -20449,6 +20561,7 @@ int main(int argc, char** argv) {
                     const float fv = std::strtof(tok.c_str() + eq + 1, nullptr);
                     if (key == "logit_bias") { req_bias_text = tok.substr(eq + 1); req_bias_present = true; }
                     else if (key == "tg") req_tg_text = tok.substr(eq + 1);
+                    else if (key == "rid") req_rid = tok.substr(eq + 1);
                     else if (key == "standing_bias") req_standing_off = std::atoi(tok.c_str() + eq + 1) == 0;
                     else if (key == "pen_from") req_pen_from = std::atoll(tok.c_str() + eq + 1);
                     else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
@@ -20552,6 +20665,8 @@ int main(int argc, char** argv) {
                 }
                 req_tg = std::move(spec);
             }
+            // the log's lines name this request until its handling here ends (its reply, or its admission to a slot)
+            const strata::core::LogRequestScope log_request_scope(req_rid);
             // the standing bias (--bias-file) for a request that brings none: the same array every time, gated by the reply
             const bool req_gated = !req_bias_present && !req_standing_off && !standing_bias.empty();
             if (req_gated) req_bias = standing_bias;
@@ -21074,6 +21189,8 @@ int main(int argc, char** argv) {
                     sl.checks = std::move(kept);
                     sl.cvec = held_cvec;
                     sl.active = true;
+                    busy_admitted(sl);
+                    strata::core::log_set_slot_request(b, req_rid.c_str());
                     sl.req_gen = next_batch_gen++;
                     sl.x = (int32_t) ids[(size_t) rd_from];
                     sl.p = rd_from;
@@ -21263,6 +21380,7 @@ int main(int argc, char** argv) {
                             if (ok) return true;
                             w = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB plus a floor of " +
                                 std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " + ram_note(mem) + ")";
+                            ram_use_say("a conversation could not be read back from the SSD tier");
                             return false;
                         };
                         if (strata::core::conversation_session_read_limits(limits, ss, g, use_mtp ? &mtp.kv_state() : nullptr,
@@ -21358,6 +21476,46 @@ int main(int argc, char** argv) {
                                              "%s. The start that could be reused is %lld tokens\n",
                                      (long long) ((int64_t) ids.size() - start), ids.size(), where, nr.tokens, (long long) nr.common,
                                      (long long) nr.common, held_txt, mine_txt, (long long) start);
+                    }
+                    // Why, in words: nothing held starts like it, it parts from what is held (the client changed text), it is new text
+                    // past what is held, a match whose state could be taken up only earlier (no checkpoint nearer) or that is on the
+                    // SSD tier and was not read back - and whether it continues a conversation the cache let go of (when, and why).
+                    {
+                        std::string miss_why;
+                        char miss_txt[320];
+                        if (nr.common == 0) {
+                            miss_why = "nothing held starts like it (a new conversation, or its start - the system prompt, the tools - changed)";
+                        } else {
+                            if ((size_t) nr.common < nr.tokens)
+                                std::snprintf(miss_txt, sizeof miss_txt, "it parts from the nearest held conversation at token %lld of its "
+                                              "%zu: the client changed or left out text there (an edited or dropped message, a compaction)",
+                                              (long long) nr.common, nr.tokens);
+                            else
+                                std::snprintf(miss_txt, sizeof miss_txt, "%lld tokens are new text past the end of the held conversation",
+                                              (long long) ((int64_t) ids.size() - nr.common));
+                            miss_why = miss_txt;
+                            if (nr.common - start >= kSayMiss) {
+                                if (std::strcmp(where, "on the SSD tier") == 0)
+                                    std::snprintf(miss_txt, sizeof miss_txt, "; %lld tokens of the match are read again: its copy on the SSD "
+                                                  "tier was not read back", (long long) (nr.common - start));
+                                else
+                                    std::snprintf(miss_txt, sizeof miss_txt, "; %lld tokens of the match are read again: its state could be "
+                                                  "taken up only at token %lld (no checkpoint nearer)", (long long) (nr.common - start),
+                                                  (long long) start);
+                                miss_why += miss_txt;
+                            }
+                        }
+                        strata::core::LostConversations::Lost lc;
+                        int64_t lc_common = 0;
+                        if (lost.longest(strata::core::conversation_marks(ids.data(), (int64_t) ids.size()),
+                                         std::max<int64_t>(nr.common, start) + strata::core::kLostStride, lc, lc_common)) {
+                            std::snprintf(miss_txt, sizeof miss_txt, "; it continues a conversation of %lld tokens (the same first %lld, to "
+                                          "within %lld) that the cache let go of at ", (long long) lc.tokens, (long long) lc_common,
+                                          (long long) strata::core::kLostStride);
+                            miss_why += miss_txt + lc.when + ": " + lc.why;
+                        }
+                        std::fprintf(stderr, "strata serve: conversation cache: why %lld of this prompt's %zu tokens are read: %s\n",
+                                     (long long) ((int64_t) ids.size() - start), ids.size(), miss_why.c_str());
                     }
                 }
             }
@@ -25567,6 +25725,8 @@ int main(int argc, char** argv) {
                     sl.tg = req_tg;
                     const auto tc2 = Clock::now();   // (the slot's old checkpoints freed)
                     sl.active = true;
+                    busy_admitted(sl);
+                    strata::core::log_set_slot_request(admit_slot, req_rid.c_str());
                     sl.req_gen = next_batch_gen++;
                     sl.x = x;
                     sl.p = p;

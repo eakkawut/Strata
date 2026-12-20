@@ -18,6 +18,7 @@ from typing import Iterator, Protocol
 from strata_control import engine_component
 from strata_control import reader_room
 from strata_control import gpu_roles
+from strata_control.engine_log import engine_line
 
 from serve.server_parts.base import ENGINE_SILENCE_S
 
@@ -224,8 +225,8 @@ def start_failure_hint(log: str | None, offset: int) -> str:
         return ""
     if DRAFT_HEAD_FAIL not in text:
         return commit_failure_hint(text)
-    said = [x.strip()[len("strata mtp: "):] for x in text.splitlines()
-            if x.strip().startswith("strata mtp: ") and ("draft head over" in x or "hint:" in x)]
+    said = [engine_line(x)[len("strata mtp: "):] for x in text.splitlines()
+            if engine_line(x).startswith("strata mtp: ") and ("draft head over" in x or "hint:" in x)]
     return ". mtp: " + DRAFT_HEAD_FAIL + ". " + (" ".join(said) if said else "Hint: " + DRAFT_HEAD_HINT)
 
 

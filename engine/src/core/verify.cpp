@@ -12,6 +12,7 @@
 #include "strata/core/device_hits_plan.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
+#include "strata/core/log_line.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/pending_cuda_error.hpp"
 #include "strata/core/window_evict.hpp"
@@ -1088,7 +1089,7 @@ void Verifier::redraw_open_rows(int T, int64_t pos0, uint64_t open, const strata
 // from the logits with every other token masked out - the same row, the same Philox position, the same sampler.  Rows
 // outside a call (nearly all of them) cost a host step on their token: the grammar never slows plain text.
 bool Verifier::tg_redraw_row(int row, const strata::core::ToolGrammarState& st, const strata::core::ToolGrammarSpec& sp,
-                             strata::kernels::SamplerParams s2, int64_t pos, std::string& err) {
+                             strata::kernels::SamplerParams s2, int64_t pos, int slot, std::string& err) {
     const OnDevice on_device(device_);
     const int32_t refused = ((volatile int32_t*) h_out_)[row];   // (read before the draw writes the row again)
     tg_mask_host_.resize((size_t) n_vocab_);
@@ -1113,11 +1114,16 @@ bool Verifier::tg_redraw_row(int row, const strata::core::ToolGrammarState& st, 
         return false;
     }
     ++tg_redraws_;
-    static const char* const kMode[] = {"out", "open", "name", "between", "parameter name", "value", "close"};
-    const unsigned m = (unsigned) st.mode;
-    std::fprintf(stderr, "strata serve: tool grammar: at position %lld (%s of a call) token %d is not allowed: drawn again, "
-                         "token %d (%llu so far)\n", (long long) pos + 1, m < 7 ? kMode[m] : "?", refused,
-                 ((volatile int32_t*) h_out_)[row], (unsigned long long) tg_redraws_);
+    // what was refused, where in which call, and what was drawn: the line a looping or confused call is read from
+    const int32_t drawn = ((volatile int32_t*) h_out_)[row];
+    const strata::core::LogRequestScope scope(slot >= 0 ? strata::core::log_slot_request(slot) : strata::core::log_request());
+    char slot_txt[24] = "";
+    if (slot >= 0) std::snprintf(slot_txt, sizeof slot_txt, "slot %d ", slot);
+    std::fprintf(stderr, "strata serve: tool grammar: %sat position %lld (%s) token %d %s is not allowed: drawn again, "
+                         "token %d %s (%llu so far)\n", slot_txt, (long long) pos + 1,
+                 strata::core::tool_grammar_where(st, sp).c_str(), refused,
+                 strata::core::tool_grammar_token_text(refused, *tg_vocab_).c_str(), drawn,
+                 strata::core::tool_grammar_token_text(drawn, *tg_vocab_).c_str(), (unsigned long long) tg_redraws_);
     return true;
 }
 
@@ -1136,7 +1142,7 @@ bool Verifier::tg_fix_solo(int T, const int32_t* tokens, int64_t pos0, std::stri
                 ensure_head_logits(T);
                 prepared = true;
             }
-            if (!tg_redraw_row(t, st, *tg_spec_, sampling_, pos0 + t, err)) return false;
+            if (!tg_redraw_row(t, st, *tg_spec_, sampling_, pos0 + t, -1, err)) return false;
         }
         if (t + 1 < T && ((volatile int32_t*) h_out_)[t] != tokens[t + 1]) break;   // the rows after it are not kept
     }
@@ -1166,7 +1172,7 @@ bool Verifier::tg_fix_batch(int S, std::string& err) {
                 ensure_full_logits(S, false);
                 prepared = true;
             }
-            if (!tg_redraw_row(t, s, sp, slot_sp_[(size_t) b], last_pos_b_[t], err)) return false;
+            if (!tg_redraw_row(t, s, sp, slot_sp_[(size_t) b], last_pos_b_[t], b, err)) return false;
         }
         for (int u = t + 1; u < S; ++u)   // the slot's next row is kept only while this pick is its token
             if (last_rows_[u] == b) {

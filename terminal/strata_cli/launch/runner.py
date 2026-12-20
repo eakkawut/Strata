@@ -24,6 +24,7 @@ import time
 from strata_control import vram_fit
 from strata_control.childenv import quiet_crash_env
 from strata_control import reader_room
+from strata_control.engine_log import engine_line
 from strata_control import atomic as _atomic_mod
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -4106,7 +4107,7 @@ def explain_engine_exit(result: dict, config: Path | None, marks: dict | None = 
     # cards are full and it runs on the processor, matched "failed" and used to be the last line shown)
     vram_cause = vram_fit.engine_stop_reason(lines)
     reader = None if vram_cause else reader_room.find(lines)      # the picture reader found no room on its card (ggml prints it, then aborts): not the engine's line, so a search of its own
-    cause = vram_cause or next((x for x in reversed(lines) if CAUSE_LINE.search(x) and not x.lstrip().startswith(("strata generate: ", "strata serve: expert"))), None)
+    cause = vram_cause or next((x for x in reversed(lines) if CAUSE_LINE.search(x) and not engine_line(x).startswith(("strata generate: ", "strata serve: expert"))), None)
     cause = (cause or (lines[-1] if lines else "")).strip()
     cause = re.sub(r"^(\[strata\]\s*)?(\d{4}-\d\d-\d\d[ T][\d:.]+\s*)?", "", cause)[:240]
     state, why = result.get("state"), result.get("error") or result.get("message")

@@ -749,7 +749,7 @@ private:
     float* tg_mask_dev_ = nullptr;
     uint64_t tg_redraws_ = 0;
     bool tg_redraw_row(int row, const strata::core::ToolGrammarState& st, const strata::core::ToolGrammarSpec& sp,
-                       strata::kernels::SamplerParams s2, int64_t pos, std::string& err);
+                       strata::kernels::SamplerParams s2, int64_t pos, int slot, std::string& err);   // slot -1: the solo request
     bool tg_fix_solo(int T, const int32_t* tokens, int64_t pos0, std::string& err);   ///< after a solo window's picks
     bool tg_fix_batch(int S, std::string& err);                                        ///< after a batch window's picks
     int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)

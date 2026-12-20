@@ -1711,6 +1711,15 @@ class StrataEngine:
             keys += " tg=" + tg
         return keys + StrataEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
 
+    def rid_key(self, cancel) -> str:
+        """` rid=<id>`: this request's id (Service._run's, the one its `[strata] request` lines print), which the engine's log
+        lines name while it reads the request in or runs it (engine core/log_line.hpp).  Not for the engines that take no
+        unknown key (the same ones the tool-call grammar leaves out); "" when the request has no id."""
+        if any(getattr(self, a, False) for a in ("hy4_engine", "inkling_engine", "ling32_engine", "split_engine", "q4s_engine")):
+            return ""
+        rid = getattr(cancel, "_strata_request_id", None)
+        return f" rid={rid}" if isinstance(rid, str) and re.fullmatch(r"[0-9a-f]{12}", rid) else ""
+
     @staticmethod
     def projection_key(sampling: dict) -> str:
         """`cvec=0|1`: the experimental-speed-projection control vector for this request, when the engine was
@@ -2333,7 +2342,7 @@ class StrataEngine:
                                    inkling=getattr(self, "inkling_engine", False),
                                    ling32=getattr(self, "ling32_engine", False),
                                    split=getattr(self, "split_engine", False),
-                                   q4s=getattr(self, "q4s_engine", False))   # (the hold's key goes on per leg: leg_keys below)
+                                   q4s=getattr(self, "q4s_engine", False)) + self.rid_key(cancel)   # (the hold's key goes on per leg: leg_keys below)
         # logprobs: only an admission's token can have an LP line here (the slot's "BT" lines carry none), so the
         # server refuses these requests unless max_tokens is 1.  The lines go to the request itself, through its
         # cancel Event: several requests read control lines at once, and the engine's lp_lines is one attribute.
@@ -2953,8 +2962,8 @@ class StrataEngine:
         self.lp_lines = LPLines(cancel)
         carry = NO_LINE                  # a line read for a token's LP line, held until it is used
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), split=getattr(self, 'split_engine', False), q4s=getattr(self, 'q4s_engine', False))} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), split=getattr(self, 'split_engine', False), q4s=getattr(self, 'q4s_engine', False))}"
+        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), split=getattr(self, 'split_engine', False), q4s=getattr(self, 'q4s_engine', False))}{self.rid_key(cancel)} {embeddings}" if embeddings else \
+            f"GEN {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), split=getattr(self, 'split_engine', False), q4s=getattr(self, 'q4s_engine', False))}{self.rid_key(cancel)}"
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
@@ -6655,6 +6664,9 @@ class Service:
         # Counts and settings only, never the prompt or the reply.
         response_id = getattr(cancel, "_strata_response_id", None)
         req_tag = f"{request_id} ({response_id})" if response_id else request_id
+        client_rid = getattr(cancel, "_strata_client_request_id", None)
+        if client_rid:
+            req_tag += f" [client {client_rid}]"
         effort = sampling.get("reasoning_effort") if isinstance(sampling, dict) else None
         try:
             n_tools = len(tools) if tools else 0
@@ -7901,6 +7913,10 @@ def make_handler(svc: Service):
             # #5004 (the config's "api_keys"): carry the key this request arrived on to Service.run(), where the
             # per-key limits count it.  Every inference path watches its cancel Event right after creating it.
             cancel._strata_key = getattr(self, "key_id", None)
+            # the id a proxy in front gave this request (X-Request-Id: the GX10 guard sends its own): the `[strata] request`
+            # lines name it beside the server's id, so the proxy's log and this one meet
+            crid = str((getattr(self, "headers", None) or {}).get("X-Request-Id") or "").strip()
+            cancel._strata_client_request_id = crid if re.fullmatch(r"[A-Za-z0-9._:-]{1,64}", crid) else None
             with svc.status_lock:
                 svc.active_cancels.add(cancel)
             sock = self.connection

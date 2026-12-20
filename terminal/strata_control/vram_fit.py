@@ -38,6 +38,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from strata_control.engine_log import ENGINE_LINE_HEAD
+
 CHUNK_STEPS = (1024, 512, 256)                   # a smaller prompt chunk, tried after the default one (1024 is the value measured end to end)
 RESERVE_FLOOR_MIB = 100                 # the lowest reserve the engine accepts without complaint (docs/INTEL.md); never raised
 AUTO_CHUNK = 2048                       # what --prefill auto came to on the 8 GB card
@@ -346,7 +348,7 @@ ENGINE_STOP_PATTERNS = (
     re.compile(r"weight arena (does not fit|failed)|cudaMalloc\(\d+\) for the weight arena failed", re.I),
     re.compile(r"(session state|head|native dense projections|weights).*(out of memory|does not fit|failed)", re.I),
 )
-ENGINE_LINE = re.compile(r"^(?:\[strata\]\s*)?strata (?:generate|serve|mtp|dflash2|prefill): ", re.I)
+ENGINE_LINE = re.compile(r"^(?:\[strata\]\s*)?(?:" + ENGINE_LINE_HEAD + r")?strata (?:generate|serve|mtp|dflash2|prefill): ", re.I)
 # a line that only reports what the walk did, never why a start stopped
 _NOT_A_STOP = re.compile(r"short of GPU memory: |trying a smaller|trying \d+ of \d+ slots|a card this small|LOW: ", re.I)
 

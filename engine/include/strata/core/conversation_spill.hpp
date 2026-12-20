@@ -15,6 +15,7 @@
 
 #include "strata/core/conversation_cache.hpp"
 #include "strata/core/conversation_file.hpp"
+#include "strata/core/conversation_lost.hpp"
 
 #include <algorithm>
 #include <condition_variable>
@@ -424,6 +425,7 @@ public:
         uint64_t serial = 0;
         size_t tokens = 0;
         uint64_t bytes = 0;
+        std::vector<uint64_t> marks;   ///< least_recently_used: the fingerprint of its tokens (conversation_lost.hpp), for the log
     };
     static constexpr size_t kDroppedKept = 64;
     std::vector<Dropped> take_dropped() {
@@ -602,7 +604,10 @@ private:
     }
     void note_dropped_locked(size_t i, Dropped::Why why) {
         if (dropped_.size() >= kDroppedKept) dropped_.erase(dropped_.begin());
-        dropped_.push_back({why, entries_.at(i).serial, entries_[i].live.ids.size(), entries_[i].bytes});
+        const auto& ids = entries_.at(i).live.ids;
+        dropped_.push_back({why, entries_[i].serial, ids.size(), entries_[i].bytes,
+                            why == Dropped::Why::least_recently_used ? conversation_marks(ids.data(), (int64_t) ids.size())
+                                                                     : std::vector<uint64_t>{}});
     }
     void drop_for_room_locked(const SavedConversation* incoming) {
         bool older = false;
