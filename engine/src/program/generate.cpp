@@ -388,28 +388,68 @@ std::string vram_batch_hint(const std::string& err, int batch) {
 }
 
 #if defined(__linux__)
-// STRATA_CRASH_BT=1 (research): a fatal signal prints the call stack to stderr (the addresses go through addr2line -e <binary>)
+// STRATA_CRASH_BT=1: a fatal signal - a segfault, a bus error, an abort (also the one an uncaught exception such as
+// std::bad_alloc ends in, after the runtime's "terminate called after throwing ..." line) - writes the call stack to
+// stderr, the log (STRATA_CRASH_BT=PATH: to that file), behind a line that says when, for which request (the
+// thread's, as the log's line head names it), which signal and at which address.  The frames read "binary(+0xOFFSET)":
+// `addr2line -f -C -i -e <binary> 0xOFFSET` names the function and the line.  Then the signal ends the process as
+// before (exit status -N: the server starts the engine again).
+// Two things keep a crash from becoming a process that waits forever: the unwinder is loaded at start (the first
+// backtrace() loads libgcc_s, which allocates - from a crash inside malloc that would hang), and the handler arms
+// alarm(20) first, so a handler that still hangs ends by SIGALRM.
 namespace {
 char g_crash_path[512] = "";
-void crash_bt_handler(int sig) {
-    void* frames[48];
-    const int n = backtrace(frames, 48);
-    const char msg[] = "strata: fatal signal, call stack:\n";
+const char* crash_signal_name(int sig) {
+    switch (sig) {
+        case SIGSEGV: return "SIGSEGV";
+        case SIGBUS: return "SIGBUS";
+        case SIGABRT: return "SIGABRT";
+        case SIGFPE: return "SIGFPE";
+        case SIGILL: return "SIGILL";
+        default: return "?";
+    }
+}
+void crash_bt_handler(int sig, siginfo_t* si, void*) {
+    alarm(20);
     int fd = 2;
     if (g_crash_path[0] != '\0') {
         const int f = open(g_crash_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
         if (f >= 0) fd = f;
     }
-    (void) !write(fd, msg, sizeof msg - 1);
-    backtrace_symbols_fd(frames, n, fd);
-    signal(sig, SIG_DFL);
-    raise(sig);
+    char head[320];
+    struct timeval tv {};
+    gettimeofday(&tv, nullptr);
+    std::tm tm{};
+    const std::time_t t = tv.tv_sec;
+    localtime_r(&t, &tm);
+    const char* rid = strata::core::log_request();
+    char addr[48] = "no address (an abort)";   // (an abort's siginfo names the sender, not an address)
+    if (sig != SIGABRT && si != nullptr) std::snprintf(addr, sizeof addr, "address %p", si->si_addr);
+    const int n = std::snprintf(head, sizeof head,
+                                "%04d-%02d-%02d %02d:%02d:%02d.%03d %s%s%sstrata: fatal signal %d (%s), %s, thread %ld; "
+                                "call stack (addr2line -f -C -i -e <binary> <offset>):\n",
+                                tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec,
+                                (int) (tv.tv_usec / 1000), rid[0] != '\0' ? "[" : "", rid, rid[0] != '\0' ? "] " : "", sig,
+                                crash_signal_name(sig), addr, (long) gettid());
+    if (n > 0) (void) !write(fd, head, (size_t) n < sizeof head ? (size_t) n : sizeof head - 1);
+    void* frames[64];
+    const int k = backtrace(frames, 64);
+    backtrace_symbols_fd(frames, k, fd);
+    raise(sig);   // (SA_RESETHAND put the default action back: the signal ends the process once the handler returns)
 }
 const bool crash_bt_installed = [] {
     const char* v = std::getenv("STRATA_CRASH_BT");
     if (v == nullptr || v[0] == '\0' || v[0] == '0') return false;
     if (v[0] != '1' || v[1] != '\0') std::snprintf(g_crash_path, sizeof g_crash_path, "%s", v);
-    for (int sg : {SIGFPE, SIGSEGV, SIGBUS, SIGABRT}) signal(sg, crash_bt_handler);
+    void* warm[2];
+    (void) backtrace(warm, 2);   // the unwinder is loaded now, not in a crash
+    struct sigaction sa {};
+    sa.sa_sigaction = crash_bt_handler;
+    sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+    sigemptyset(&sa.sa_mask);
+    for (int sg : {SIGFPE, SIGSEGV, SIGBUS, SIGABRT, SIGILL}) sigaction(sg, &sa, nullptr);
+    std::fprintf(stderr, "strata: crash report on (STRATA_CRASH_BT): a fatal signal writes the call stack to %s\n",
+                 g_crash_path[0] != '\0' ? g_crash_path : "the log");
     return true;
 }();
 }  // namespace
