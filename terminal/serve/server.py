@@ -5881,6 +5881,10 @@ class Service:
         if hasattr(self.engine, "split_view"):          # opt-in split serving: the hand-overs so far (serve/split.py)
             live["split_serve"] = self.engine.split_view()
         engine = {"model": self.model, "max_context": self.reported_ctx(), "images": self.has_vision(),
+                  # what a gateway tells its clients about the model: its full name (config "model_title"), its family, the
+                  # longest answer and the thinking level of a request that names none
+                  "title": getattr(self, "model_title", None), "family": self.family, "max_output": self.output_cap(),
+                  "default_effort": getattr(self, "config_effort", None),
                   # #4636: the engine process generation; a history record from an earlier one is from before a restart, so its
                   # KV cache is gone and the Context gauge must not show it as cached
                   "gen": getattr(self.engine, "gen", None),
@@ -10465,6 +10469,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     line = thinking_level_line(svc.config_effort, svc.inkling, level_source)
     if line:
         print(line, flush=True)
+    svc.model_title = str(cfg["model_title"])[:200] if cfg.get("model_title") else None   # the model's full name, for /metrics
     svc.codex_thread_titles = cfg.get("codex_thread_titles") is True    # #923: opt-in, off by default
     svc.codex_compaction_cache = cfg.get("codex_compaction_cache") is True   # #924: opt-in, off by default
     try:
