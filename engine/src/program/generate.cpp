@@ -1583,7 +1583,9 @@ void usage() {
                  "  --expert-use-log P   --serve: count every expert the requests call (answers and prompts) and keep\n"
                  "                       the counts in the text file P across restarts: the experts never called, by\n"
                  "                       layer, then one line per expert.  Written on QUIT and every\n"
-                 "                       --expert-profile-save-every minutes between requests, with a line in the log\n"
+                 "                       --expert-profile-save-every minutes between requests, with a line in the log.\n"
+                 "                       The next start fills the cache by these counts (--expert-profile decides\n"
+                 "                       between equals): the experts in use, never one nobody called while others wait\n"
                  "  --no-hit-poke        R4.2d's A/B arm.  The hit path pokes the driver once right after its\n"
                  "                       launch so the GPU starts while the CPU pool runs; without it the work\n"
                  "                       waits for the next driver entry and does not overlap at all.\n"
@@ -7557,6 +7559,16 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "strata generate: profile %s: %zu ranked pairs, built for %lld slots\n",
                      o.expert_profile.c_str(), profile.size(), (long long) pslots);
+        // --expert-use-log: what the requests really called, over all the runs it counted, goes before the profile's order:
+        // the cache begins with the experts in use, and one nobody ever called gets a slot only when all the others have one
+        if (!o.expert_use_log.empty() && stages.empty()) {
+            strata::core::ExpertUse use;
+            if (const int64_t called = use.read(o.expert_use_log, o.pack, g.n_layers, g.n_expert); called > 0) {
+                use.order(profile);
+                std::fprintf(stderr, "strata generate: the cache is filled by use: %lld of %lld experts were called before (%s)\n",
+                             (long long) called, (long long) (g.n_layers * g.n_expert), o.expert_use_log.c_str());
+            }
+        }
     }
     // #477: the whole ranking as loaded, the prior of --expert-profile-save's order (a layer split keeps only
     // CUDA0's pairs in `profile` below).  Empty without --expert-profile-save.
@@ -13981,7 +13993,9 @@ int main(int argc, char** argv) {
         // gfx906 layer has no such attribute, Metal reports every Mac as integrated, and Windows has no page drop
         // (tools/test_uma_drop_guard.py checks this guard).
 #if defined(__linux__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)   // SPARK-UMA-DROP
-        if (srcp == &src && gpu_holds_all && !multi_gpu && stages.empty() && [] {
+        // With --expert-use-log a cache of part of the experts gives them back too: what it holds needs no second copy, and
+        // the rest comes back as it is called (the sweep between requests, below, keeps it so).
+        if (srcp == &src && (gpu_holds_all || (!o.expert_use_log.empty() && borrow == nullptr)) && !multi_gpu && stages.empty() && [] {
                 const char* v = std::getenv("STRATA_UMA_DROP_PAGES");
                 return v == nullptr || v[0] != '0';
             }()) {
@@ -13998,8 +14012,9 @@ int main(int argc, char** argv) {
                 (void) cudaMemGetInfo(&f1, &tb);
                 // only when pages were given back
                 if (freed > 0)
-                    std::fprintf(stderr, "strata serve: this GPU shares the system memory and holds every expert, so the "
-                                         "model file's cached copy of them is given back.\n");
+                    std::fprintf(stderr, "strata serve: this GPU shares the system memory and holds %s, so the "
+                                         "model file's cached copy of them is given back.\n",
+                                 gpu_holds_all ? "every expert" : "the experts in use");
                 const char* tr = std::getenv("STRATA_UMA_DROP_PAGES");   // 2: the numbers too (research)
                 if (tr != nullptr && tr[0] == '2')
                     std::fprintf(stderr, "strata serve: STRATA_UMA_DROP_PAGES: %.2f GiB of expert pages given back in %.1f ms; "
@@ -17265,10 +17280,45 @@ int main(int argc, char** argv) {
                                     : before == 0 ? "a new file" : (std::to_string(before) + " experts called before").c_str(),
                          prompts ? "" : "; the prompt path's chunks are not counted");
         }
+        std::vector<uint8_t> use_recent(expert_use.on() ? (size_t) (g.n_layers * g.n_expert) : 0, 0);   // called since the last sweep
+        auto expert_use_take = [&] {
+            (void) sp.take_expert_counts(use_prompts);
+            for (size_t i = 0; i < use_recent.size(); ++i) use_recent[i] |= drive.d.routed[i] + use_prompts[i] != 0;
+            expert_use.add(drive.d.routed, use_prompts);
+        };
+        // The experts out of use leave the RAM.  In the cache the adaptive tier already gives their slots to the called ones;
+        // the model file's pages are the other place: the OS keeps every blob it ever read there, those the cache holds
+        // (a second copy) and those nobody calls any more alike, until something else needs the room.  Between requests,
+        // at most every kUseSweepS seconds, the pages of both go; an expert outside the cache that was called since the
+        // last sweep keeps its pages.  On a thread of its own, at low priority: a page dropped under a reader is only
+        // read again.  Linux with the GGUF read in place, one GPU (drop_cached_pages).
+        constexpr double kUseSweepS = 120.0;
+        struct SweepThread {
+            std::thread t;
+            std::atomic<bool> busy{false};
+            ~SweepThread() { if (t.joinable()) t.join(); }
+        } use_sweep;
+        Clock::time_point use_swept_at = Clock::now();
+        auto expert_use_sweep = [&] {
+            if (!expert_use.on() || srcp != &src || !stages.empty() || use_sweep.busy.load() ||
+                Clock::now() - use_swept_at < std::chrono::duration<double>(kUseSweepS)) return;
+            use_swept_at = Clock::now();
+            expert_use_take();
+            if (std::find(use_recent.begin(), use_recent.end(), (uint8_t) 1) == use_recent.end()) return;   // no request since
+            std::vector<uint8_t> keep(use_recent.size(), 0);
+            for (size_t i = 0; i < keep.size(); ++i) keep[i] = use_recent[i] && i < host_res.size() && host_res[i] < 0;
+            std::fill(use_recent.begin(), use_recent.end(), (uint8_t) 0);
+            if (use_sweep.t.joinable()) use_sweep.t.join();
+            use_sweep.busy = true;
+            use_sweep.t = std::thread([&src, &use_sweep, keep = std::move(keep), ne = g.n_expert] {
+                strata::core::spill_detail::lower_thread_priority();
+                (void) src.drop_cached_pages([&](int64_t l, int64_t e) { return keep[(size_t) (l * ne + e)] != 0; });
+                use_sweep.busy = false;
+            });
+        };
         auto expert_use_save = [&](const char* why) {
             if (!expert_use.on()) return;
-            (void) sp.take_expert_counts(use_prompts);
-            expert_use.add(drive.d.routed, use_prompts);
+            expert_use_take();
             std::vector<uint8_t> in_cache((size_t) (g.n_layers * g.n_expert), host_res.empty() ? 1 : 0);
             for (size_t i = 0; i < host_res.size() && i < in_cache.size(); ++i) in_cache[i] = host_res[i] >= 0;
             std::string e;
@@ -20321,6 +20371,7 @@ int main(int argc, char** argv) {
             if (!heat.empty() && line != "QUIT" && o.expert_profile_save_min > 0 &&
                 Clock::now() - profile_saved_at >= std::chrono::duration<double>(o.expert_profile_save_min * 60.0))
                 save_profile("periodic");
+            if (line != "QUIT") expert_use_sweep();
             if (expert_use.on() && line != "QUIT" && o.expert_profile_save_min > 0 &&
                 Clock::now() - use_saved_at >= std::chrono::duration<double>(o.expert_profile_save_min * 60.0))
                 expert_use_save("periodic");

@@ -15,6 +15,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace strata::core {
@@ -25,7 +26,15 @@ public:
     /// The number of experts the file had counted before; -1: a file that is not ours or of another pack (it is kept
     /// aside as `<path>.old`).
     int64_t open(const std::string& path, const std::string& pack, int64_t n_layers, int64_t n_expert, const std::string& now) {
-        path_ = path; pack_ = pack; nl_ = n_layers; ne_ = n_expert; since_ = now;
+        const int64_t was = read(path, pack, n_layers, n_expert);
+        path_ = path;
+        if (since_.empty()) since_ = now;
+        if (was < 0) std::rename(path.c_str(), (path + ".old").c_str());
+        return was;
+    }
+    /// The file's counts, the file left as it is: the number of experts called before, 0 without a file, -1 when it is not ours.
+    int64_t read(const std::string& path, const std::string& pack, int64_t n_layers, int64_t n_expert) {
+        pack_ = pack; nl_ = n_layers; ne_ = n_expert; since_.clear();
         const size_t n = (size_t) (nl_ * ne_);
         answers_.assign(n, 0);
         prompts_.assign(n, 0);
@@ -47,14 +56,20 @@ public:
             }
         }
         f.close();
-        if (!ok || pack_was != pack_ || rows != nl_ * ne_) {
-            std::rename(path.c_str(), (path + ".old").c_str());
-            return -1;
-        }
+        if (!ok || pack_was != pack_ || rows != nl_ * ne_) return -1;
         answers_ = std::move(a);
         prompts_ = std::move(p);
-        if (!since.empty()) since_ = since;
+        since_ = since;
         return nl_ * ne_ - never();
+    }
+    /// The ranking a cache is filled by, by use: the experts called most in answers first, then those only prompts
+    /// called, the never-called ones last; equal ones keep their place in `ranked`.
+    void order(std::vector<std::pair<int32_t, int32_t>>& ranked) const {
+        auto at = [&](const std::pair<int32_t, int32_t>& p) { return (size_t) (p.first * ne_ + p.second); };
+        std::stable_sort(ranked.begin(), ranked.end(), [&](const auto& x, const auto& y) {
+            const size_t a = at(x), b = at(y);
+            return answers_[a] != answers_[b] ? answers_[a] > answers_[b] : prompts_[a] > prompts_[b];
+        });
     }
     bool on() const { return !path_.empty(); }
     const std::string& path() const { return path_; }
