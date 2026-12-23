@@ -389,6 +389,50 @@ std::string vram_batch_hint(const std::string& err, int batch) {
 }
 
 #if defined(__linux__)
+// ONE ENGINE FOR EVERY MODEL SHAPE.  The kernels are compiled for one shape (STRATA_GEOMETRY: flash_next for
+// Qwen3.8-Flash-Next, q4_lite for Qwen4-35B-A3B), so an engine folder holds a program per shape: `strata`, and beside it
+// `strata-<shape>` for each other one (engine/spark/build_both.sh makes the folder from one checkout).  `strata` is the one
+// to run for all of them: it reads the shape in the model file (--native) first and, when that is another program's,
+// becomes it (exec: the same process, arguments, streams and environment).  With no such program beside it nothing
+// happens here and the start refuses the model by name, as before.
+static void become_model_shape(int argc, char** argv) {
+    const char* model = nullptr;
+    for (int i = 1; i + 1 < argc; ++i)
+        if (std::strcmp(argv[i], "--native") == 0) model = argv[i + 1];
+    if (model == nullptr || std::getenv("STRATA_SHAPE_EXEC") != nullptr) return;   // (set by the exec below: never twice)
+    struct Shape { const char* name; int64_t n_embd, n_layers; };
+    static constexpr Shape kShapes[] = {{"flash_next", 2560, 48}, {"q4_lite", 2048, 40}};
+    try {
+        strata::GgufFile gguf(model);
+        // (the two keys as they stand: geometry_from_gguf refuses a file its own build cannot run)
+        const strata::MetaValue* arch = gguf.get("general.architecture");
+        if (arch == nullptr) return;
+        auto num = [&](const char* key) -> int64_t {
+            const strata::MetaValue* v = gguf.get(arch->s + "." + key);
+            return v != nullptr && v->is_num() ? (int64_t) v->u : -1;
+        };
+        const int64_t n_embd = num("embedding_length"), blocks = num("block_count"), mtp = std::max<int64_t>(num("nextn_predict_layers"), 0);
+        for (const Shape& s : kShapes) {
+            if (s.n_embd != n_embd || (s.n_layers != blocks && s.n_layers != blocks - mtp)) continue;
+            if (std::strcmp(s.name, strata::core::kGeometryName) == 0) return;
+            char self[4096];
+            const ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+            if (n <= 0) return;
+            self[n] = '\0';
+            const std::string to = (std::filesystem::path(self).parent_path() / (std::string("strata-") + s.name)).string();
+            if (access(to.c_str(), X_OK) != 0) return;
+            std::fprintf(stderr, "strata: the model is of the shape %s, this program of %s: going on as %s\n", s.name,
+                         strata::core::kGeometryName, to.c_str());
+            setenv("STRATA_SHAPE_EXEC", "1", 1);
+            execv(to.c_str(), argv);
+            std::fprintf(stderr, "strata: %s could not be started: %s\n", to.c_str(), std::strerror(errno));
+            unsetenv("STRATA_SHAPE_EXEC");
+            return;
+        }
+    } catch (const std::exception&) {   // (a file that cannot be read: the start below says so)
+    }
+}
+
 // STRATA_CRASH_BT=1: a fatal signal - a segfault, a bus error, an abort (also the one an uncaught exception such as
 // std::bad_alloc ends in, after the runtime's "terminate called after throwing ..." line) - writes the call stack to
 // stderr, the log (STRATA_CRASH_BT=PATH: to that file), behind a line that says when, for which request (the
@@ -3953,6 +3997,9 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     // the log's lines say when they were written and for which request (core/log_line.hpp); still unbuffered
     strata::core::install_log_line_head();
+#if defined(__linux__)
+    become_model_shape(argc, argv);   // (before any GPU is touched)
+#endif
     // A requested pipelined MTP window needs deferred commits. Keep an explicit
     // self-commit choice, but prevent architecture defaults from silently overriding the request.
     if (strata::program::batch_groups::disable_default_self_commit(std::getenv("STRATA_PIPED_MTP"), std::getenv("STRATA_BATCH_SELF_COMMIT"))) {
