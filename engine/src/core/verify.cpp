@@ -1128,7 +1128,7 @@ bool Verifier::tg_redraw_row(int row, const strata::core::ToolGrammarState& st, 
 }
 
 bool Verifier::tg_fix_solo(int T, const int32_t* tokens, int64_t pos0, std::string& err) {
-    if (tg_vocab_ == nullptr || tg_spec_ == nullptr || tokens == nullptr) return true;
+    if (tg_vocab_ == nullptr || !tg_spec_ || tokens == nullptr) return true;
     strata::core::ToolGrammarState st = tg_state_;
     bool prepared = false;
     for (int t = 0; t < T; ++t) {

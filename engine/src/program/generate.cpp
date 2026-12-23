@@ -18569,7 +18569,7 @@ int main(int argc, char** argv) {
         auto slot_gate_reach = [&](int b) {
             BSlot& ps = bs[(size_t) b];
             if (tg_vocab.on()) {   // the tool-call grammar: the slot's tools and where its reply is (an idle slot: none)
-                const strata::core::ToolGrammarSpec* sp = ps.active ? ps.tg.get() : nullptr;
+                const std::shared_ptr<const strata::core::ToolGrammarSpec> sp = ps.active ? ps.tg : nullptr;
                 ver.set_slot_tool_grammar(b, sp, sp != nullptr ? strata::core::tool_grammar_track(ps.tg_track, ps.ids.data(), (int64_t) ps.ids.size(),
                                                                                                     tg_vocab, *sp)
                                                                : strata::core::ToolGrammarState{},
@@ -20790,6 +20790,8 @@ int main(int argc, char** argv) {
                 }
                 req_tg = std::move(spec);
             }
+            // until the reply's first window the verifier has no tools: the windows that read this prompt are not constrained
+            ver.set_tool_grammar(nullptr, strata::core::ToolGrammarState{}, 0);
             // the log's lines name this request until its handling here ends (its reply, or its admission to a slot)
             const strata::core::LogRequestScope log_request_scope(req_rid);
             // the standing bias (--bias-file) for a request that brings none: the same array every time, gated by the reply
@@ -25171,7 +25173,7 @@ int main(int argc, char** argv) {
                                cudaMemcpyHostToDevice);
                 }
                 if (tg_vocab.on())   // the tool-call grammar: the request's tools and where the reply consumed so far is in a call
-                    ver.set_tool_grammar(req_tg.get(), req_tg ? strata::core::tool_grammar_track(tg_track, consumed.data(), (int64_t) consumed.size(),
+                    ver.set_tool_grammar(req_tg, req_tg ? strata::core::tool_grammar_track(tg_track, consumed.data(), (int64_t) consumed.size(),
                                                                                                 tg_vocab, *req_tg)
                                                               : strata::core::ToolGrammarState{},
                                          tg_from);

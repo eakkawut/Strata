@@ -45,6 +45,7 @@
 #include <functional>
 #include <map>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -211,27 +212,31 @@ public:
     }
     /// The solo request's tools (null = no grammar), its state after the tokens the state has consumed (the fed-back
     /// head not included) and the first position whose pick is the reply's (a merged first window holds prompt rows:
-    /// their picks are not constrained).  Set before every window.
-    void set_tool_grammar(const strata::core::ToolGrammarSpec* sp, const strata::core::ToolGrammarState& st, int64_t pick_from) {
-        tg_spec_ = sp;
+    /// their picks are not constrained).  Set before every window of the reply, and to null when a request begins: the
+    /// windows its prompt is read in run before its own is set.  The verifier shares the spec: until 2026-12-23 it kept a
+    /// bare pointer, and those prompt windows walked the tools of the request before, freed with it (std::bad_alloc or a
+    /// segfault, some 80 ms into a request).
+    void set_tool_grammar(std::shared_ptr<const strata::core::ToolGrammarSpec> sp, const strata::core::ToolGrammarState& st,
+                          int64_t pick_from) {
+        if (next_) next_->set_tool_grammar(sp, st, pick_from);
+        tg_spec_ = std::move(sp);
         tg_state_ = st;
         tg_pick_from_ = pick_from;
-        if (next_) next_->set_tool_grammar(sp, st, pick_from);
     }
     /// The same for a batch slot, before every batch window that holds it.
-    void set_slot_tool_grammar(int slot, const strata::core::ToolGrammarSpec* sp, const strata::core::ToolGrammarState& st,
-                               int64_t pick_from) {
+    void set_slot_tool_grammar(int slot, std::shared_ptr<const strata::core::ToolGrammarSpec> sp,
+                               const strata::core::ToolGrammarState& st, int64_t pick_from) {
+        if (next_) next_->set_slot_tool_grammar(slot, sp, st, pick_from);
         if (slot >= 0) {
             if ((size_t) slot >= slot_tg_spec_.size()) {
-                slot_tg_spec_.resize((size_t) slot + 1, nullptr);
+                slot_tg_spec_.resize((size_t) slot + 1);
                 slot_tg_state_.resize((size_t) slot + 1);
                 slot_tg_from_.resize((size_t) slot + 1, 0);
             }
-            slot_tg_spec_[(size_t) slot] = sp;
+            slot_tg_spec_[(size_t) slot] = std::move(sp);
             slot_tg_state_[(size_t) slot] = st;
             slot_tg_from_[(size_t) slot] = pick_from;
         }
-        if (next_) next_->set_slot_tool_grammar(slot, sp, st, pick_from);
     }
     /// The picks the grammar drew again since the verifier began.
     uint64_t tool_grammar_redraws() const { return tg_redraws_; }
@@ -739,10 +744,10 @@ private:
     uint64_t gate_open_rows(int T, const int32_t* tokens) const;   ///< the rows of a solo window drawn without the bias (bit t)
     void redraw_open_rows(int T, int64_t pos0, uint64_t open, const strata::kernels::SamplerParams& sp);
     const strata::core::ToolGrammarVocab* tg_vocab_ = nullptr;   ///< set_tool_grammar_vocab (null = off)
-    const strata::core::ToolGrammarSpec* tg_spec_ = nullptr;     ///< set_tool_grammar: the solo request's tools
+    std::shared_ptr<const strata::core::ToolGrammarSpec> tg_spec_;   ///< set_tool_grammar: the solo request's tools
     strata::core::ToolGrammarState tg_state_;
     int64_t tg_pick_from_ = 0;
-    std::vector<const strata::core::ToolGrammarSpec*> slot_tg_spec_;   ///< set_slot_tool_grammar, per slot
+    std::vector<std::shared_ptr<const strata::core::ToolGrammarSpec>> slot_tg_spec_;   ///< set_slot_tool_grammar, per slot
     std::vector<strata::core::ToolGrammarState> slot_tg_state_;
     std::vector<int64_t> slot_tg_from_;
     std::vector<float> tg_mask_host_;
