@@ -233,6 +233,13 @@ public:
 
     const PrefillStats& stats() const { return stats_; }
 
+    /// --expert-use-log: from now on every chunk's routed experts are counted on the card, after the router (one small
+    /// launch a layer).  False when the card has no room for the table (n_layers x n_expert uint32).
+    bool count_experts(int64_t n_layers, int64_t n_expert);
+    /// The counts since the last call, added to `into` (n_layers x n_expert).  Any time: a chunk being read meanwhile is
+    /// counted now or at the next call.
+    bool take_expert_counts(std::vector<uint64_t>& into);
+
     /// multi-GPU: the experts the peer GPU holds are computed THERE for every prompt chunk (up to `cap_rows` routed
     /// rows per layer; the rest of the peer's experts are read by this GPU over P2P).  Allocates the peer's buffers for
     /// chunks of up to init's `chunk` tokens.  Needs P2P between the two cards.
@@ -443,6 +450,11 @@ private:
     void release();                          // the destructor's cleanup (also `reset`'s)
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    // --expert-use-log: the counts on the card (kept through release(): the buffers' re-layouts do not lose them) and
+    // what of them was taken already (uint32, taken as a difference, so a wrap is no loss)
+    uint32_t* use_dev_ = nullptr;
+    int64_t use_layers_ = 0, use_experts_ = 0;
+    std::vector<uint32_t> use_taken_;
     PrefillStats stats_;
 };
 

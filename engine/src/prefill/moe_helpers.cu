@@ -65,6 +65,13 @@ __global__ void copy16_group_kernel(GroupArgs ga, int first, int n, int64_t na, 
     else if (i < m + 2 * nz) { if (q == n - 1) cd[ga.d_stride + (i - m - nz)] = make_uint4(0, 0, 0, 0); }
     else if (i == m + 2 * nz && tail_dst != nullptr) tail_dst[q] = src[ga.tail_off];
 }
+// --expert-use-log: how often each expert of a layer was routed in a chunk
+__global__ void count_ids_kernel(const int32_t* __restrict__ ids, int64_t n, int n_expert, uint32_t* __restrict__ hist) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int32_t e = ids[i];
+    if (e >= 0 && e < n_expert) atomicAdd(&hist[e], 1u);
+}
 __global__ void copy1_kernel(const uint8_t* __restrict__ a, int64_t na, const uint8_t* __restrict__ b, int64_t nb,
                              uint8_t* __restrict__ ab_dst, const uint8_t* __restrict__ c, int64_t nc, uint8_t* __restrict__ c_dst) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -231,6 +238,12 @@ void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interlea
     if (rows <= 0) return;
     swiglu_kernel<<<blocks(rows * n_ff), 256, 0, (cudaStream_t) stream>>>(gu, h, rows, n_ff, interleaved);
     ck(cudaGetLastError(), "swiglu");
+}
+
+void count_ids(const int32_t* ids, int64_t n, int n_expert, uint32_t* hist, void* stream) {
+    if (n <= 0) return;
+    count_ids_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(ids, n, n_expert, hist);
+    ck(cudaGetLastError(), "count ids");
 }
 
 void iota(int32_t* dst, int64_t n, void* stream) {

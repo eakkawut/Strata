@@ -137,6 +137,8 @@ void down_row_scales(float* sd, const int32_t* bounds, int n, const float* tails
 
 /// dst[i] = i for i < n (the identity row map MMQ's MoE mode writes through).
 void iota(int32_t* dst, int64_t n, void* stream);
+/// hist[id] += 1 for each of the n ids in [0, n_expert) (device; --expert-use-log).
+void count_ids(const int32_t* ids, int64_t n, int n_expert, uint32_t* hist, void* stream);
 
 /// y[i] = float(x[i]) for FP16 bits x.
 void f16_to_f32(const uint16_t* x, float* y, int64_t n, void* stream);

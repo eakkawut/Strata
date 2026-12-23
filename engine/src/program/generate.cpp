@@ -59,6 +59,7 @@
 #include "strata/core/session_save_reclaim.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/conversation_spill.hpp"
+#include "strata/core/expert_use.hpp"
 #include "strata/core/log_line.hpp"
 #include "strata/core/park_pool_policy.hpp"
 #include "strata/core/auto_cache.hpp"
@@ -1003,6 +1004,8 @@ struct Options {
     /// `expert_profile_save_min` minutes between requests.  Empty (the default): nothing is counted or written.
     std::string expert_profile_save;
     double expert_profile_save_min = 10.0;
+    /// --expert-use-log PATH: which experts are ever called (core/expert_use.hpp).  Empty (the default): nothing is counted.
+    std::string expert_use_log;
     /// --serve, --draft-costs FILE (the server passes it; empty = off, the policy measures as before): the draft policy's window costs are
     /// a table learned once on this machine and then fixed, so the same request gives the same answer on every start.  A file learned
     /// under another key (card, driver, engine, model, settings; draft_costs_key()) or a missing / broken one: this run learns a new one
@@ -1533,6 +1536,10 @@ void usage() {
                  "                       VRAM, then the routing counted since the start) as a profile at P, on\n"
                  "                       QUIT and every --expert-profile-save-every MIN minutes (default 10;\n"
                  "                       0 = on QUIT only) between requests; start from it with --expert-profile P\n"
+                 "  --expert-use-log P   --serve: count every expert the requests call (answers and prompts) and keep\n"
+                 "                       the counts in the text file P across restarts: the experts never called, by\n"
+                 "                       layer, then one line per expert.  Written on QUIT and every\n"
+                 "                       --expert-profile-save-every minutes between requests, with a line in the log\n"
                  "  --no-hit-poke        R4.2d's A/B arm.  The hit path pokes the driver once right after its\n"
                  "                       launch so the GPU starts while the CPU pool runs; without it the work\n"
                  "                       waits for the next driver entry and does not overlap at all.\n"
@@ -4580,6 +4587,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-hit-poke") o.no_hit_poke = true;
         else if (a == "--expert-profile") o.expert_profile = next("--expert-profile");
         else if (a == "--expert-profile-save") o.expert_profile_save = next("--expert-profile-save");
+        else if (a == "--expert-use-log") o.expert_use_log = next("--expert-use-log");
         else if (a == "--draft-costs") o.draft_costs = next("--draft-costs");
         else if (a == "--draft-costs-key") o.draft_costs_key = next("--draft-costs-key");
         else if (a == "--expert-profile-save-every")
@@ -17196,6 +17204,34 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: the expert profile was not saved: %s\n", e.c_str());
             profile_saved_at = Clock::now();
         };
+        // --expert-use-log: which experts the requests call, counted from here on (the start-up's own windows are not)
+        strata::core::ExpertUse expert_use;
+        std::vector<uint64_t> use_prompts;
+        Clock::time_point use_saved_at = Clock::now();
+        if (!o.expert_use_log.empty()) {
+            const int64_t before = expert_use.open(o.expert_use_log, o.pack, g.n_layers, g.n_expert, wall_now());
+            drive.d.routed.assign((size_t) (g.n_layers * g.n_expert), 0);
+            use_prompts.assign((size_t) (g.n_layers * g.n_expert), 0);
+            const bool prompts = stages.empty() && sp.count_experts(g.n_layers, g.n_expert);
+            std::fprintf(stderr, "strata serve: expert use: counted into %s (%s)%s\n", o.expert_use_log.c_str(),
+                         before < 0 ? "a new file: the one there was of another pack, kept as .old"
+                                    : before == 0 ? "a new file" : (std::to_string(before) + " experts called before").c_str(),
+                         prompts ? "" : "; the prompt path's chunks are not counted");
+        }
+        auto expert_use_save = [&](const char* why) {
+            if (!expert_use.on()) return;
+            (void) sp.take_expert_counts(use_prompts);
+            expert_use.add(drive.d.routed, use_prompts);
+            std::vector<uint8_t> in_cache((size_t) (g.n_layers * g.n_expert), host_res.empty() ? 1 : 0);
+            for (size_t i = 0; i < host_res.size() && i < in_cache.size(); ++i) in_cache[i] = host_res[i] >= 0;
+            std::string e;
+            if (expert_use.save(in_cache, wall_now(), e))
+                std::fprintf(stderr, "strata serve: expert use (%s): %s; every expert is listed in %s\n", why,
+                             expert_use.summary(in_cache).c_str(), expert_use.path().c_str());
+            else
+                std::fprintf(stderr, "strata serve: expert use: not saved: %s\n", e.c_str());
+            use_saved_at = Clock::now();
+        };
         // stdin is read on its own thread, so a STOP line reaches a request that is still running (the client went
         // away, or pressed Esc): the flag is checked between prompt chunks and between verify windows.
         // 0.1.44: the reader is detached and may sit in read(2) past QUIT (the server writes more, or closes stdin, while
@@ -20238,6 +20274,9 @@ int main(int argc, char** argv) {
             if (!heat.empty() && line != "QUIT" && o.expert_profile_save_min > 0 &&
                 Clock::now() - profile_saved_at >= std::chrono::duration<double>(o.expert_profile_save_min * 60.0))
                 save_profile("periodic");
+            if (expert_use.on() && line != "QUIT" && o.expert_profile_save_min > 0 &&
+                Clock::now() - use_saved_at >= std::chrono::duration<double>(o.expert_profile_save_min * 60.0))
+                expert_use_save("periodic");
             if (line == "QUIT") {
                 std::fprintf(stderr, "strata serve: stop asked at %s\n", wall_now().c_str());
                 // An orderly stop with --conversation-spill-persist keeps every conversation, not only the ones the RAM tier
@@ -26220,6 +26259,7 @@ int main(int argc, char** argv) {
             }
         }
         save_profile("exit");   // #477: QUIT, or the server closed stdin
+        expert_use_save("at the stop");
 #if defined(STRATA_USE_HIP) && defined(__linux__)
         kfdq_exit::g_stop.store(nullptr);   // the flag goes with this scope
 #endif

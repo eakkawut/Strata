@@ -1875,6 +1875,34 @@ Prefill::Prefill() : impl_(new Impl) {}
 Prefill::~Prefill() {
     clear_taps();
     release();
+    if (use_dev_ != nullptr) (void) cudaFree(use_dev_);
+}
+
+bool Prefill::count_experts(int64_t n_layers, int64_t n_expert) {
+    if (use_dev_ != nullptr) return true;
+    const size_t bytes = (size_t) (n_layers * n_expert) * sizeof(uint32_t);
+    if (cudaMalloc((void**) &use_dev_, bytes) != cudaSuccess || cudaMemset(use_dev_, 0, bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        if (use_dev_ != nullptr) (void) cudaFree(use_dev_);
+        use_dev_ = nullptr;
+        return false;
+    }
+    use_layers_ = n_layers;
+    use_experts_ = n_expert;
+    use_taken_.assign((size_t) (n_layers * n_expert), 0);
+    return true;
+}
+
+bool Prefill::take_expert_counts(std::vector<uint64_t>& into) {
+    if (use_dev_ == nullptr || into.size() != use_taken_.size()) return false;
+    std::vector<uint32_t> now(use_taken_.size());
+    if (cudaMemcpy(now.data(), use_dev_, now.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    for (size_t i = 0; i < now.size(); ++i) into[i] += (uint32_t) (now[i] - use_taken_[i]);
+    use_taken_ = std::move(now);
+    return true;
 }
 
 bool Prefill::reserve_taps(const std::vector<int>& layers, int64_t cap_rows, int64_t n_embd, std::string& err, bool block_input) {
@@ -6086,6 +6114,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.logits, (int) m.g->n_expert, pass, l, strata::kernels::LoopTarget::kMoeGate, (int) T, m.cs);
 #endif
                     route(m.logits, m.ids, m.w, T, m.g->n_expert, m.cs);
+                    if (use_dev_ != nullptr && l < use_layers_)
+                        mmq::count_ids(m.ids, T * K, (int) use_experts_, use_dev_ + l * use_experts_, m.cs);
                     // RESEARCH HOOK (141-research, opt-in, never on by default): STRATA_DBG_FEAT=<file> dumps, per MoE layer and chunk,
                     // the routed ids + weights (and for the layers in STRATA_DBG_FEAT_LAYERS the router-input hidden state, bf16);
                     // STRATA_DBG_ROUTE_OVERRIDE=<file> replaces the routing of the layers listed in that file with the file's ids + weights.

@@ -668,6 +668,9 @@ struct ExpertDispatch {
     /// Plan v0.3 P6: decayed routing counts per (layer, expert) during decode (sized by the caller; empty = off),
     /// which the driver uses to swap the most-routed missing experts into the VRAM tier between rounds.
     std::vector<float> usage;
+    /// --expert-use-log: every routed (layer, expert) counted, never decayed (sized by the caller; empty = off).  The
+    /// driver takes the counts between requests (core/expert_use.hpp).
+    std::vector<uint64_t> routed;
     /// The adaptive tier's evictions reach the device's table before the next window, not when the round's copies
     /// land: until then doorbell_publish_res can skip a layer's activation while the pool computes an evicted expert
     /// from the one published before.  The driver sets it where the tier does not wait for its copies
