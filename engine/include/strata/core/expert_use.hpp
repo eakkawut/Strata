@@ -6,12 +6,16 @@
 // small kernel after the router.  The counts go to one text file, written between requests and at the stop, and
 // the next start goes on from it (the same pack only), so "never" means never since the file was begun.
 //
+// Kept for years: the counts only grow (64 bits), and at the first save of a new month the file as the last month left it
+// stays beside it as `<name>-YYYY-MM<ext>`; what a month called is its file less the one before.
+//
 // The file: `#` lines first (the summary, and the never-called experts of each layer), then one line per expert,
 // `layer expert answers prompts in_cache`.  Written beside and renamed over, so a reader never sees half of it.
 #pragma once
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -40,7 +44,7 @@ public:
         prompts_.assign(n, 0);
         std::ifstream f(path);
         if (!f) return 0;
-        std::string line, pack_was, since;
+        std::string line, pack_was, since, month;
         long long l = -1, e = -1;
         std::vector<uint64_t> a(n, 0), p(n, 0);
         int64_t rows = 0;
@@ -48,6 +52,7 @@ public:
         while (ok && std::getline(f, line)) {
             if (line.rfind("# pack ", 0) == 0) pack_was = line.substr(7);
             else if (line.rfind("# since ", 0) == 0) since = line.substr(8);
+            else if (line.rfind("# written ", 0) == 0) month = line.substr(10, 7);
             else if (!line.empty() && line[0] != '#') {
                 std::istringstream s(line);
                 unsigned long long av = 0, pv = 0;
@@ -60,6 +65,7 @@ public:
         answers_ = std::move(a);
         prompts_ = std::move(p);
         since_ = since;
+        month_ = month;
         return nl_ * ne_ - never();
     }
     /// The ranking a cache is filled by, by use: the experts called most in answers first, then those only prompts
@@ -117,7 +123,16 @@ public:
         return b;
     }
 
-    bool save(const std::vector<uint8_t>& in_cache, const std::string& now, std::string& err) const {
+    bool save(const std::vector<uint8_t>& in_cache, const std::string& now, std::string& err) {
+        if (const std::string m = now.substr(0, 7); m != month_) {   // a new month: the last one's file stays under its name
+            if (month_.size() == 7) {
+                const std::filesystem::path p(path_);
+                std::error_code ec;
+                std::filesystem::copy_file(p, p.parent_path() / (p.stem().string() + "-" + month_ + p.extension().string()),
+                                           std::filesystem::copy_options::skip_existing, ec);
+            }
+            month_ = m;
+        }
         const std::string tmp = path_ + ".tmp";
         std::FILE* f = std::fopen(tmp.c_str(), "w");
         if (f == nullptr) { err = "cannot write " + tmp; return false; }
@@ -145,7 +160,7 @@ public:
 
 private:
     static constexpr const char* kMagic = "# strata expert use 1";
-    std::string path_, pack_, since_;
+    std::string path_, pack_, since_, month_;   // month_: of the file on the disk (YYYY-MM)
     int64_t nl_ = 0, ne_ = 0;
     std::vector<uint64_t> answers_, prompts_;
 };
