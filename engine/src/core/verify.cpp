@@ -4,6 +4,7 @@
 #if !defined(STRATA_HIP_GFX906)
 #define STRATA_VERIFY_HGL 1
 #endif
+#include "strata/prefill/moe_mmq.hpp"   // count_ids
 #include "strata/core/batch_rows.hpp"
 #include "strata/core/per_device_flag.hpp"
 #include "strata/core/sm75_series.hpp"
@@ -900,6 +901,7 @@ Verifier::~Verifier() {
         if (e) cudaEventDestroy(e);
     if (arena_) cudaFree(arena_);
     if (mk_counters_) cudaFree(mk_counters_);
+    if (use_dev_) cudaFree(use_dev_);
     if (hcount_d_) cudaFree(hcount_d_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_tree_parent_, h_tree_anc_, h_tree_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
 #ifdef STRATA_WITH_LOOP
@@ -909,6 +911,33 @@ Verifier::~Verifier() {
 #endif
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
+}
+
+bool Verifier::count_experts(int64_t n_layers, int64_t n_expert) {
+    if (use_dev_ != nullptr) return true;
+    const OnDevice on_dev(device_);
+    const size_t n = (size_t) (n_layers * n_expert);
+    if (cudaMalloc((void**) &use_dev_, n * sizeof(uint32_t)) != cudaSuccess || cudaMemset(use_dev_, 0, n * sizeof(uint32_t)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        if (use_dev_ != nullptr) (void) cudaFree(use_dev_);
+        use_dev_ = nullptr;
+        return false;
+    }
+    use_taken_.assign(n, 0);
+    return true;
+}
+
+bool Verifier::take_expert_counts(std::vector<uint64_t>& into) {
+    if (use_dev_ == nullptr || into.size() != use_taken_.size()) return false;
+    const OnDevice on_dev(device_);
+    std::vector<uint32_t> now(use_taken_.size());
+    if (cudaMemcpy(now.data(), use_dev_, now.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    for (size_t i = 0; i < now.size(); ++i) into[i] += (uint32_t) (now[i] - use_taken_[i]);
+    use_taken_ = std::move(now);
+    return true;
 }
 
 void Verifier::set_peer(PeerExperts* peer, int parity) {
@@ -3593,6 +3622,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                               strata::core::tail_skip_rank(), cs);
         }
         if (ar_on()) {
+            if (use_dev_ != nullptr) strata::prefill::mmq::count_ids(ids_ + tb * K, (int64_t) n * K, (int) NE, use_dev_ + l * NE, cs);
 #ifdef STRATA_Q4_OPT
             if (!plan_fused)
 #endif

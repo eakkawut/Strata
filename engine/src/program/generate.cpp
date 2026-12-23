@@ -14613,6 +14613,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata serve: %s\n", err.c_str());
             return 1;
         }
+        if (!o.expert_use_log.empty() && stages.empty() && !ver.count_experts(g.n_layers, g.n_expert))   // (before its graphs are captured)
+            std::fprintf(stderr, "strata serve: expert use: no room on the card for the answers' table: windows with every expert resident are not counted\n");
         if (prefill_head_alias_bound && use_mtp) mtp.set_window_R(ver.final_R_all());
         if (peer.valid()) {
             peer.set_target_flag(ver.h_flag());
@@ -17273,6 +17275,10 @@ int main(int argc, char** argv) {
         if (!o.expert_use_log.empty()) {
             const int64_t before = expert_use.open(o.expert_use_log, o.pack, g.n_layers, g.n_expert, wall_now());
             drive.d.routed.assign((size_t) (g.n_layers * g.n_expert), 0);
+            {   // (what the start-up's own windows counted on the card is not a request's)
+                std::vector<uint64_t> before_serving(drive.d.routed.size(), 0);
+                (void) ver.take_expert_counts(before_serving);
+            }
             use_prompts.assign((size_t) (g.n_layers * g.n_expert), 0);
             const bool prompts = stages.empty() && sp.count_experts(g.n_layers, g.n_expert);
             std::fprintf(stderr, "strata serve: expert use: counted into %s (%s)%s\n", o.expert_use_log.c_str(),
@@ -17283,6 +17289,7 @@ int main(int argc, char** argv) {
         std::vector<uint8_t> use_recent(expert_use.on() ? (size_t) (g.n_layers * g.n_expert) : 0, 0);   // called since the last sweep
         auto expert_use_take = [&] {
             (void) sp.take_expert_counts(use_prompts);
+            (void) ver.take_expert_counts(drive.d.routed);   // (the windows with every expert resident: counted on the card)
             for (size_t i = 0; i < use_recent.size(); ++i) use_recent[i] |= drive.d.routed[i] + use_prompts[i] != 0;
             expert_use.add(drive.d.routed, use_prompts);
         };

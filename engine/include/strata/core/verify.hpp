@@ -238,6 +238,13 @@ public:
             slot_tg_from_[(size_t) slot] = pick_from;
         }
     }
+    /// --expert-use-log with every expert resident: such a window plans on the card and its routed ids never reach the
+    /// host's dispatch, so its graph counts them itself (one small launch a layer).  Call before the first window is
+    /// captured; false when the card has no room for the table.  A window that rings the host is counted there.
+    bool count_experts(int64_t n_layers, int64_t n_expert);
+    /// The counts since the last call, added to `into` (n_layers x n_expert).  Between windows.
+    bool take_expert_counts(std::vector<uint64_t>& into);
+
     /// The picks the grammar drew again since the verifier began.
     uint64_t tool_grammar_redraws() const { return tg_redraws_; }
 
@@ -743,6 +750,8 @@ private:
     uint64_t gate_redo_rows(int T, uint64_t open, int row0 = 0) const;   ///< closed rows whose argmax token (h_out_) is a listed token
     uint64_t gate_open_rows(int T, const int32_t* tokens) const;   ///< the rows of a solo window drawn without the bias (bit t)
     void redraw_open_rows(int T, int64_t pos0, uint64_t open, const strata::kernels::SamplerParams& sp);
+    uint32_t* use_dev_ = nullptr;           ///< count_experts: n_layers x n_expert, never zeroed (taken as a difference)
+    std::vector<uint32_t> use_taken_;
     const strata::core::ToolGrammarVocab* tg_vocab_ = nullptr;   ///< set_tool_grammar_vocab (null = off)
     std::shared_ptr<const strata::core::ToolGrammarSpec> tg_spec_;   ///< set_tool_grammar: the solo request's tools
     strata::core::ToolGrammarState tg_state_;
